@@ -226,7 +226,9 @@ smoothed(iface) = 0.3 × new_weight + 0.7 × previous_smoothed
 | `EMA_ALPHA` | 0.3 | Blend fraction for the new observation |
 | Half-life | ~60–90 s | At 30 s polling intervals |
 
-The EMA state is kept per user in memory and reset on process restart.
+The EMA state is kept per user in `/run/omr-admin-weight-ema.json`, shared by
+every uvicorn worker (a router's polls land on any of them) and kept across
+omr-admin restarts, not across reboots.
 An interface that goes offline **bypasses** EMA entirely — its softmax input is
 forced to `−∞` so the weight drops to the minimum immediately without waiting
 for the moving average to decay.
@@ -294,13 +296,16 @@ the latest snapshot.  If fewer than 2 timestamped points exist for an
 interface, its current snapshot is used unchanged.
 
 When PyTorch is installed and at least 5 timestamped history points are
-available for an interface, extrapolations use a small neural network
-(MLP: Linear(1→16)→Tanh→Linear(16→8)→Tanh→Linear(8→1)) trained online on the
-history window with exponential sample weighting (half-life per metric).
-This path can capture non-linear trends that linear regression misses.
+available for an interface, extrapolations use the weighted linear trend,
+damped past the last sample (its slope halved at each half-life of horizon),
+plus a small neural network correction (MLP: Linear(1→16)→Tanh→Linear(16→8)→
+Tanh→Linear(8→1)) fitted on what the trend misses, with exponential sample
+weighting (half-life per metric). The correction fades with the horizon too.
 
 When PyTorch is absent, or for interfaces with fewer than 5 points, extrapolations
-fall back to **exponentially weighted linear regression** (half-life 300 s).
+fall back to **exponentially weighted linear regression**, with the half-life
+of each metric: 120 s for congestion, 180 s for latency, loss, jitter and RTT,
+600 s for bandwidth, BBR bandwidth and signal quality.
 
 All extrapolated values are clamped to physically valid ranges (e.g. loss stays
 in [0, 100]).
@@ -419,13 +424,16 @@ WAN interface covering four metrics: **congestion**, **loss**, **jitter**, and
 
 | Condition | Method |
 |-----------|--------|
-| PyTorch installed, ≥ 5 history points | MLP trained online on the history window (can capture curves) |
+| PyTorch installed, ≥ 5 history points | Damped linear trend + MLP correction trained on the history window |
 | PyTorch installed, < 5 history points | Exponentially weighted linear regression (fallback) |
 | PyTorch not installed | Exponentially weighted linear regression |
 
-The MLP is a fresh 1→16→8→1 network trained for 100 Adam steps each call, with
-exponential sample weighting (half-life per metric) and L2 regularisation to
-prevent wild extrapolation.  Predictions from both methods are clamped to
+The MLP is a fresh 1→16→8→1 network, from a fixed start (the same history
+always gives the same forecast), trained with LBFGS (20 iterations) once per
+history in a request, on the residuals of the linear trend, with exponential
+sample weighting (half-life per metric) and L2 regularisation. Far ahead
+only the damped trend is left: it adds slope × half-life / ln 2 at most, as
+latency, loss and congestion tend to come back rather than drift for an hour.  Predictions from both methods are clamped to
 physically valid ranges and labelled with a `confidence` level.
 
 | Parameter | Default | Range | Description |
@@ -445,7 +453,15 @@ Each interface entry contains four sub-objects (`congestion`, `loss`, `jitter`,
 | `slope_per_min` | Change per minute in native units (positive = worsening) |
 | `eta_moderate_s` | Seconds to reach moderate severity; `null` if not trending there |
 | `eta_high_s` | Seconds to reach high severity; `null` if not trending there |
-| `eta_severe_s` | Seconds to reach severe; `null` if not trending there |
+| `eta_severe_s` | Seconds to reach severe; `null` if not trending there. With PyTorch, from the damped trend of `predicted`: a level past its ceiling is `null` |
+
+The ETAs follow the trend `predicted` follows, from the same point: the
+weighted regression line at the last sample, not the sample itself, so a spike
+above the line does not give an ETA sooner than the forecast. A level the
+current value already reached is `0`.
+
+The example above is the linear forecast (no PyTorch) of congestion rising
+5.6 per minute on a straight line to 28: 28 + 5.6 × 5 = 56 at +300 s.
 | `confidence` | `high` (≥5 points, ≥2 min window) \| `medium` \| `low` \| `none` |
 
 Severity levels per metric:
@@ -464,9 +480,9 @@ Example response:
   "wwan0": {
     "congestion": {
       "current": 28.0, "current_level": "low",
-      "predicted": 62.0, "predicted_level": "moderate",
+      "predicted": 56.0, "predicted_level": "moderate",
       "trend": "rising", "slope_per_min": 5.6,
-      "eta_moderate_s": 389, "eta_high_s": 836, "eta_severe_s": null,
+      "eta_moderate_s": 236, "eta_high_s": 504, "eta_severe_s": 664,
       "confidence": "high"
     },
     "loss": {
@@ -542,8 +558,10 @@ silently omitted — no `NaN` lines are emitted.
 
 ## 10. Online learning (fine-tuning)
 
-`POST /metrics/decision/train` runs one SGD step minimising the MSE between
-the model's current softmax output and a caller-supplied target distribution.
+`POST /metrics/decision/train` runs one Adam step minimising the KL divergence
+(summed over the interfaces) between the model's current softmax output and a
+caller-supplied target distribution. The Adam state is kept between calls, and
+reset when the model is.
 
 ```jsonc
 // Tell the engine that eth0 is the best interface
@@ -717,7 +735,8 @@ Adds `"dscp_classes"` and `"dscp_by_interface"` — see
 | No metrics stored for user | `GET /metrics/decision` returns `{}` |
 | All interfaces offline | Equal weights (128 each for 2 interfaces, min 1) |
 | EMA cold start (first call) | EMA initialised at current weights — no jump |
-| InfluxDB unavailable | Falls back to JSON file backend transparently |
+| InfluxDB not configured, its client missing, or its init failing at startup | JSON file backend, until the next start |
+| InfluxDB unavailable while running | No fallback: `POST /metrics` answers 503 and `GET /metrics/decision` `{}` until it is back |
 | `preemptive=true` with JSON backend | History fetch skipped; current snapshot only |
 | `predict=true` with JSON backend | Current snapshot used (no history available) |
 | `predict=true`, < 2 history points | Current snapshot used for that interface |
@@ -728,6 +747,15 @@ Adds `"dscp_classes"` and `"dscp_by_interface"` — see
 | InfluxDB retention push fails | Retried with exponential backoff (5 attempts, absorbs InfluxDB 3 still starting up after boot); warning logged and installer-set retention remains as hard floor if all attempts fail |
 | `dscp=true`, < 2 history points for an interface | That interface's class forecast falls back to the current snapshot |
 | `dscp=true` with JSON backend / PyTorch not installed | Still works — class formula runs on current-snapshot features, blended with the heuristic scorer's probabilities |
+
+### JSON backend storage
+
+Without InfluxDB, the latest snapshot of each interface is kept in one file
+per user, `/etc/openmptcprouter-vps-admin/omr-metrics/<user>.json` (0600, in
+a 0700 directory): a `POST /metrics` rewrites only its router's file, a
+decision poll reads only it. A snapshot over a day old is dropped. The former
+single file, `omr-metrics.json`, is removed at start: every router's
+snapshot is back at its next post.
 
 ---
 

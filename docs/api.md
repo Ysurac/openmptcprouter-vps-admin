@@ -244,7 +244,7 @@ learning engine.
 | GET | `/metrics/history` | Historical metrics (requires InfluxDB); 429 when two history or report reads already run on that worker |
 | GET | `/metrics/report` | Availability report per WAN interface (requires InfluxDB); 503 when the query fails, 429 as `/metrics/history` |
 | GET | `/metrics/decision` | Model-assigned weight for each WAN interface |
-| GET | `/metrics/quality/forecast` | Link-quality forecast |
+| GET | `/metrics/quality/forecast` | Link-quality forecast; 10000 history rows at most over all interfaces |
 | POST | `/metrics/decision/train` | Train the decision model |
 | POST | `/metrics/decision/reset` | Reset the decision model |
 | GET/POST | `/metrics/decision/auto` | Get/set the auto-learning state |

@@ -741,6 +741,78 @@ class TestVpnIpsOwnership:
         assert body["reason"] == "remoteip already used by another user"
         assert not drop.called and not modif.called
 
+    def test_address_of_a_disabled_router_is_stale(self, other_client):
+        # Its router can't log in to post another: mqvpn gave its dynamic
+        # address to this one, refused it for good while the disabled
+        # user's DNATs went to it
+        config = _config()
+        config["users"][0]["openmptcprouter"].update(vpnremoteip="10.255.220.3", vpnlocalip="10.255.220.1",
+                                                    disabled=True)
+        with patch("omr_admin._mqvpn_sessions", return_value=None), \
+             patch("omr_admin._drop_stale_remoteip") as drop:
+            body, _ = self._post(other_client, config, remoteip="10.255.220.3", localip="10.255.220.1")
+        assert body["result"] == "done"
+        assert drop.call_args.args[1] == ["openmptcprouter"]
+
+    def test_mqvpn_address_of_a_router_without_session_is_stale(self, other_client):
+        config = _config()
+        config["users"][0]["openmptcprouter"].update(vpnremoteip="10.255.220.3", vpnlocalip="10.255.220.1")
+        subnet = ipaddress.ip_network("10.255.220.0/24")
+        for live, done in (({"readonly"}, True),                       # the holder has no session
+                           ({"readonly", "openmptcprouter"}, False),    # it has one: its own
+                           (set(), False)):                             # the caller has none either
+            with patch("omr_admin._mqvpn_sessions", return_value=(subnet, live, None)), \
+                 patch("omr_admin._drop_stale_remoteip") as drop:
+                body, _ = self._post(other_client, config, remoteip="10.255.220.3", localip="10.255.220.1")
+            assert (body["result"] == "done") is done, live
+            assert drop.called is done, live
+        # Out of MQVPN's subnet: only OpenVPN's leases tell
+        config["users"][0]["openmptcprouter"]["vpnremoteip"] = "10.255.252.6"
+        with patch("omr_admin._mqvpn_sessions", return_value=(subnet, {"readonly"}, None)), \
+             patch("omr_admin._openvpn_leases", return_value={}):
+            body, _ = self._post(other_client, config, remoteip="10.255.252.6", localip="10.255.252.1")
+        assert body["reason"] == "remoteip already used by another user"
+
+    def test_mqvpn_session_address_tells_who_has_it(self, other_client):
+        # Two live routers that swapped addresses at an mqvpn restart: each
+        # refused the other's for good, their DNATs crossed
+        config = _config()
+        config["users"][0]["openmptcprouter"].update(vpnremoteip="10.255.220.3", vpnlocalip="10.255.220.1")
+        subnet = ipaddress.ip_network("10.255.220.0/24")
+        live = {"readonly", "openmptcprouter"}
+        for held, done in (({"10.255.220.3": "readonly", "10.255.220.2": "openmptcprouter"}, True),
+                           ({"10.255.220.3": "openmptcprouter"}, False),  # the holder's own
+                           ({}, False)):                                  # no session has it
+            with patch("omr_admin._mqvpn_sessions", return_value=(subnet, live, held)), \
+                 patch("omr_admin._drop_stale_remoteip") as drop:
+                body, _ = self._post(other_client, config, remoteip="10.255.220.3", localip="10.255.220.1")
+            assert (body["result"] == "done") is done, held
+            assert drop.called is done, held
+
+    def test_address_of_another_routers_session_refused(self, other_client):
+        # stored by nobody yet: its router's DNATs came here until it posted
+        config = _config()
+        subnet = ipaddress.ip_network("10.255.220.0/24")
+        held = {"10.255.220.3": "openmptcprouter", "10.255.220.4": "(global)"}
+        with patch("omr_admin._mqvpn_sessions", return_value=(subnet, {"readonly", "openmptcprouter"}, held)), \
+             patch("omr_admin._drop_stale_remoteip"):
+            body, modif = self._post(other_client, config, remoteip="10.255.220.3", localip="10.255.220.1")
+            assert body["reason"] == "remoteip already used by another user"
+            assert not modif.called
+            # a session of the global key is no user's: not refused for it
+            body, _ = self._post(other_client, config, remoteip="10.255.220.4", localip="10.255.220.1")
+        assert body["result"] == "done"
+
+    def test_mqvpn_sessions_read_their_addresses(self):
+        status = {"clients": [{"user": "a", "vpn_ip": "10.255.220.2"}, {"user": "b", "vpn_ip": ""}]}
+        with patch("omr_admin._mqvpn_server_cfg", return_value={"subnet": "10.255.220.0/24"}), \
+             patch("omr_admin._mqvpn_status", return_value=status):
+            assert omr_admin._mqvpn_sessions()[1:] == ({"a", "b"}, {"10.255.220.2": "a"})
+        # before mqvpn 0.21.0: no vpn_ip, the addresses unknown
+        with patch("omr_admin._mqvpn_server_cfg", return_value={"subnet": "10.255.220.0/24"}), \
+             patch("omr_admin._mqvpn_status", return_value={"clients": [{"user": "a"}]}):
+            assert omr_admin._mqvpn_sessions()[1:] == ({"a"}, None)
+
     def test_conntrack_of_a_taken_over_address_flushed(self, other_client):
         # the flows the previous holder's DNATs set up reached this router
         config = _config()

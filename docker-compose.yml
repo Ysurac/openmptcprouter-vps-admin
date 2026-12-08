@@ -125,38 +125,6 @@ services:
     depends_on:
       influxdb-init:
         condition: service_completed_successfully
-      torch-init:
-        condition: service_completed_successfully
-
-  # -------------------------------------------------------------------------
-  # PyTorch model init — pre-initialises omr-decision-model.pt, then exits
-  # Mirrors install_omr-ai.sh step 6; imports _make_model() from omr_metrics.py
-  # directly so the architecture is always in sync.
-  # -------------------------------------------------------------------------
-  torch-init:
-    <<: *torch-build
-    profiles: ["torch"]
-    restart: "no"
-    entrypoint: ["/bin/sh", "-c"]
-    command:
-      - |
-        python3 -c "
-        import sys, os
-        dest = '/etc/openmptcprouter-vps-admin/omr-decision-model.pt'
-        if os.path.exists(dest):
-            print('Decision model already exists, skipping.')
-            sys.exit(0)
-        sys.path.insert(0, '/app')
-        import omr_metrics, torch
-        model = omr_metrics._make_model()
-        os.makedirs(os.path.dirname(dest), exist_ok=True)
-        tmp = dest + '.tmp'
-        torch.save(model.state_dict(), tmp)
-        os.replace(tmp, dest)
-        print('Decision model saved to ' + dest)
-        "
-    volumes:
-      - omr-data:/etc/openmptcprouter-vps-admin
 
   # -------------------------------------------------------------------------
   # App — with pre-built PyTorch image (ML decision engine, larger image)
@@ -167,36 +135,6 @@ services:
     depends_on:
       influxdb-init:
         condition: service_completed_successfully
-      torch-image-init:
-        condition: service_completed_successfully
-
-  # -------------------------------------------------------------------------
-  # PyTorch model init — pre-built image variant
-  # -------------------------------------------------------------------------
-  torch-image-init:
-    <<: *torch-image-build
-    profiles: ["torch-image"]
-    restart: "no"
-    entrypoint: ["/bin/sh", "-c"]
-    command:
-      - |
-        python3 -c "
-        import sys, os
-        dest = '/etc/openmptcprouter-vps-admin/omr-decision-model.pt'
-        if os.path.exists(dest):
-            print('Decision model already exists, skipping.')
-            sys.exit(0)
-        sys.path.insert(0, '/app')
-        import omr_metrics, torch
-        model = omr_metrics._make_model()
-        os.makedirs(os.path.dirname(dest), exist_ok=True)
-        tmp = dest + '.tmp'
-        torch.save(model.state_dict(), tmp)
-        os.replace(tmp, dest)
-        print('Decision model saved to ' + dest)
-        "
-    volumes:
-      - omr-data:/etc/openmptcprouter-vps-admin
 
   # -------------------------------------------------------------------------
   # InfluxDB 3 Core

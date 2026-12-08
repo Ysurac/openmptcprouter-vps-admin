@@ -27,6 +27,7 @@ import pytest
 # Capture the real open/replace before any autouse fixture can shadow them.
 _REAL_OPEN = builtins.open
 _REAL_REPLACE = os.replace
+_REAL_REMOVE = os.remove
 
 import omr_metrics
 from conftest import ADMIN_USER, RW_USER, omr_admin, app
@@ -133,8 +134,9 @@ def reset_backend(tmp_path, monkeypatch):
     monkeypatch.setattr(omr_metrics, "AUTO_STATE_FILE", str(tmp_path / "auto-learning.json"))
     # nor its removed users' cutoffs
     monkeypatch.setattr(omr_metrics, "PURGED_USERS_FILE", str(tmp_path / "purged.json"))
-    # nor its JSON snapshot: run as root on a VPS, a test wrote the real one
+    # nor its JSON snapshots: run as root on a VPS, a test wrote the real ones
     monkeypatch.setattr(omr_metrics, "METRICS_FILE", str(tmp_path / "omr-metrics.json"))
+    monkeypatch.setattr(omr_metrics, "METRICS_DIR", str(tmp_path / "omr-metrics"))
     monkeypatch.setattr(omr_metrics, "_purged_cache", {"key": None, "data": {}})
     # nor its decision model: a fresh one is saved now
     monkeypatch.setattr(omr_metrics, "DECISION_MODEL_FILE", str(tmp_path / "omr-decision-model.pt"))
@@ -673,7 +675,7 @@ class TestJSONBackend:
             assert backend.read_user("nobody") == {}
 
     def test_write_interface_persists_data(self, tmp_path):
-        metrics_file = tmp_path / "omr-metrics.json"
+        metrics_dir = tmp_path / "omr-metrics"
         backend = omr_metrics.JSONBackend()
         # Override the autouse builtins.open mock with the real one so actual
         # file I/O reaches the filesystem.
@@ -681,16 +683,16 @@ class TestJSONBackend:
             patch("builtins.open", new=_REAL_OPEN),
             patch("os.replace", new=_REAL_REPLACE),
             patch("os.path.isfile", wraps=os.path.isfile),
-            patch.object(omr_metrics, "METRICS_FILE", str(metrics_file)),
+            patch.object(omr_metrics, "METRICS_DIR", str(metrics_dir)),
         ):
-            backend.write_interface("alice", _WAN)
+            backend.write_interface("alice", {**_WAN, "timestamp": int(time.time())})
             result = backend.read_user("alice")
         assert "wan" in result
         assert result["wan"]["latency"] == 25.0
 
     def test_write_interface_is_atomic(self, tmp_path):
         """Data is written to a tmp file then replaced — no partial writes."""
-        metrics_file = tmp_path / "omr-metrics.json"
+        metrics_dir = tmp_path / "omr-metrics"
         backend = omr_metrics.JSONBackend()
         replaced = []
 
@@ -702,23 +704,22 @@ class TestJSONBackend:
             patch("builtins.open", new=_REAL_OPEN),
             patch("os.replace", side_effect=spy_replace),
             patch("os.path.isfile", wraps=os.path.isfile),
-            patch.object(omr_metrics, "METRICS_FILE", str(metrics_file)),
+            patch.object(omr_metrics, "METRICS_DIR", str(metrics_dir)),
         ):
             backend.write_interface("alice", _WAN)
 
         assert len(replaced) == 1
         src, dst = replaced[0]
         assert src.endswith(".tmp")
-        assert dst == str(metrics_file)
+        assert dst == str(metrics_dir / "alice.json")
 
     def test_write_interface_merges_multiple_interfaces(self, tmp_path):
-        metrics_file = tmp_path / "omr-metrics.json"
         backend = omr_metrics.JSONBackend()
         with (
             patch("builtins.open", new=_REAL_OPEN),
             patch("os.replace", new=_REAL_REPLACE),
             patch("os.path.isfile", wraps=os.path.isfile),
-            patch.object(omr_metrics, "METRICS_FILE", str(metrics_file)),
+            patch.object(omr_metrics, "METRICS_DIR", str(tmp_path / "omr-metrics")),
         ):
             now = int(time.time())
             backend.write_interface("alice", {**_WAN, "timestamp": now})
@@ -728,28 +729,47 @@ class TestJSONBackend:
         assert "wan2" in result
 
     def test_entries_over_a_day_old_evicted(self, tmp_path):
-        metrics_file = tmp_path / "omr-metrics.json"
+        metrics_dir = tmp_path / "omr-metrics"
+        metrics_dir.mkdir()
         now = int(time.time())
-        metrics_file.write_text(json.dumps({
-            "alice": {"old": {**_WAN, "interface": "old", "timestamp": now - 2 * 86400},
-                      "wan": {**_WAN, "timestamp": now - 60}},
-            "gone": {"wan": {**_WAN, "timestamp": now - 3 * 86400}},     # a removed user
-        }))
+        (metrics_dir / "alice.json").write_text(json.dumps(
+            {"old": {**_WAN, "interface": "old", "timestamp": now - 2 * 86400},
+             "wan": {**_WAN, "timestamp": now - 60}}))
+        # a router that stopped posting
+        (metrics_dir / "gone.json").write_text(json.dumps(
+            {"wan": {**_WAN, "timestamp": now - 3 * 86400}}))
         backend = omr_metrics.JSONBackend()
         with (
             patch("builtins.open", new=_REAL_OPEN),
             patch("os.replace", new=_REAL_REPLACE),
             patch("os.path.isfile", wraps=os.path.isfile),
-            patch.object(omr_metrics, "METRICS_FILE", str(metrics_file)),
+            patch.object(omr_metrics, "METRICS_DIR", str(metrics_dir)),
         ):
             assert sorted(backend.interfaces("alice")) == ["wan"]   # the allowance counts the live ones
             backend.write_interface("alice", {**_WAN2, "timestamp": now})
             data = backend.read_all()
         assert sorted(data) == ["alice"]
         assert sorted(data["alice"]) == ["wan", "wan2"]
+        assert sorted(json.loads((metrics_dir / "alice.json").read_text())) == ["wan", "wan2"]
+
+    def test_a_write_rewrites_that_user_only(self, tmp_path):
+        # One file for every router: each POST rewrote and fsynced them all
+        metrics_dir = tmp_path / "omr-metrics"
+        backend = omr_metrics.JSONBackend()
+        now = int(time.time())
+        with (
+            patch("builtins.open", new=_REAL_OPEN),
+            patch("os.replace", new=_REAL_REPLACE),
+            patch.object(omr_metrics, "METRICS_DIR", str(metrics_dir)),
+        ):
+            backend.write_interface("bob", {**_WAN, "timestamp": now})
+            bob = os.stat(metrics_dir / "bob.json")
+            backend.write_interface("alice", {**_WAN, "timestamp": now})
+            backend.write_interface("alice/../bob", {**_WAN2, "timestamp": now})
+            assert os.stat(metrics_dir / "bob.json").st_ino == bob.st_ino
+            assert sorted(backend.read_all()) == ["alice", "alice/../bob", "bob"]
 
     def test_write_interface_uses_backend_lock(self, tmp_path):
-        metrics_file = tmp_path / "omr-metrics.json"
         backend = omr_metrics.JSONBackend()
         events = []
 
@@ -764,7 +784,7 @@ class TestJSONBackend:
             patch("builtins.open", new=_REAL_OPEN),
             patch("os.replace", new=_REAL_REPLACE),
             patch("os.path.isfile", wraps=os.path.isfile),
-            patch.object(omr_metrics, "METRICS_FILE", str(metrics_file)),
+            patch.object(omr_metrics, "METRICS_DIR", str(tmp_path / "omr-metrics")),
             patch.object(omr_metrics.JSONBackend, "_lock", _LockSpy()),
         ):
             backend.write_interface("alice", _WAN)
@@ -774,7 +794,7 @@ class TestJSONBackend:
     def test_write_interface_reports_failure(self):
         backend = omr_metrics.JSONBackend()
         # The temp file is made with mkstemp (os.open): it passed only where
-        # METRICS_FILE's directory did not exist, and wrote it where it did.
+        # the metrics directory did not exist, and wrote it where it did.
         with (
             patch("os.path.isfile", return_value=False),
             patch("builtins.open", side_effect=OSError("disk full")),
@@ -874,6 +894,19 @@ class TestBackendSelection:
         with patch("builtins.open", return_value=io.StringIO(self._config_with())):
             backend = omr_metrics._init_backend()
         assert isinstance(backend, omr_metrics.JSONBackend)
+
+    def test_json_backend_removes_the_former_single_file(self, tmp_path):
+        # Every router's WAN addresses, read by nothing any more
+        import io
+        legacy = tmp_path / "omr-metrics.json"
+        legacy.write_text("{}")
+        with (
+            patch("builtins.open", return_value=io.StringIO(self._config_with())),
+            patch("os.remove", new=_REAL_REMOVE),
+            patch.object(omr_metrics, "METRICS_FILE", str(legacy)),
+        ):
+            omr_metrics._init_backend()
+        assert not legacy.exists()
 
     def test_influxdb_config_without_token_uses_json(self):
         import io
@@ -1306,6 +1339,13 @@ class TestPredictDecisionEndpoint:
         ):
             user_client.get("/metrics/decision?predict=true&horizon=600")
         assert captured["since_seconds"] >= 600
+        # 50 points only: horizon=86400 read 10 days of rows at each poll
+        with (
+            patch.object(omr_metrics, "_read_user", return_value={"wan": _WAN}),
+            patch.object(omr_metrics, "_read_history", side_effect=fake_read_history),
+        ):
+            user_client.get("/metrics/decision?predict=true&horizon=86400")
+        assert captured["since_seconds"] == 86400
 
 
 # ===========================================================================
@@ -3220,19 +3260,19 @@ class TestPurgeUser:
         return backend, mock_client
 
     def test_drops_json_snapshot_of_that_user_only(self, tmp_path):
-        metrics_file = tmp_path / "omr-metrics.json"
+        metrics_dir = tmp_path / "omr-metrics"
+        metrics_dir.mkdir()
         now = int(time.time())
-        metrics_file.write_text(json.dumps({
-            "alice": {"wan": {**_WAN, "timestamp": now}},
-            "bob": {"wan": {**_WAN, "timestamp": now}},
-        }))
+        for user in ("alice", "bob"):
+            (metrics_dir / f"{user}.json").write_text(json.dumps({"wan": {**_WAN, "timestamp": now}}))
         with (
             patch("builtins.open", new=_REAL_OPEN),
             patch("os.replace", new=_REAL_REPLACE),
-            patch.object(omr_metrics, "METRICS_FILE", str(metrics_file)),
+            patch("os.remove", new=_REAL_REMOVE),
+            patch.object(omr_metrics, "METRICS_DIR", str(metrics_dir)),
         ):
             omr_metrics.purge_user("alice")
-        assert sorted(json.loads(metrics_file.read_text())) == ["bob"]
+        assert sorted(p.name for p in metrics_dir.glob("*.json")) == ["bob.json"]
 
     def test_drops_ema_of_that_user_only(self):
         omr_metrics._apply_ema("alice", {"wan": 0.5, "wan2": 0.5})
@@ -3607,7 +3647,49 @@ class TestForecastMetric:
             assert result["eta_severe_s"] == 0
         hist = [{**_WAN, "timestamp": _FM_T0 + i * 30, "congestion": {"score": s, "level": "severe"}}
                 for i, s in enumerate([98.0, 95.0, 92.0])]
-        assert omr_metrics._predict_congestion(hist)["eta_severe_s"] == 0
+        assert omr_metrics._forecast_metric(
+            hist, ("congestion", "score"), omr_metrics._CONGESTION_LEVELS,
+            hi_clamp=100.0, halflife_s=120.0,
+        )["eta_severe_s"] == 0
+
+    def test_eta_and_predicted_start_from_the_same_point(self):
+        # A spike above the line: the ETA started from the spike (high in
+        # 118 s), the forecast from the line (high only past 200 s)
+        hist = _loss_history([0.2 * i for i in range(1, 9)] + [3.6])
+        kwargs = dict(hi_clamp=100.0, halflife_s=180.0)
+        with patch.object(omr_metrics, "_TORCH_AVAILABLE", False):
+            eta = omr_metrics._forecast_metric(
+                hist, ("loss",), omr_metrics._LOSS_THRESHOLDS, **kwargs)["eta_high_s"]
+            at_eta = omr_metrics._forecast_metric(
+                hist, ("loss",), omr_metrics._LOSS_THRESHOLDS, horizon_s=eta, **kwargs)
+        assert at_eta["predicted"] == pytest.approx(5.0, abs=0.02)   # the high threshold
+
+    def test_eta_follows_the_damped_torch_trend(self):
+        # Loss rising 0.5 %/min to 2 %: the torch forecast's damped trend
+        # tops out near 4.2 %, the straight line's ETA said severe in 26 min
+        hist = _loss_history([i * 0.25 for i in range(9)])
+        kwargs = dict(hi_clamp=100.0, horizon_s=3600, halflife_s=180.0)
+        with patch.object(omr_metrics, "_TORCH_AVAILABLE", False):
+            linear = omr_metrics._forecast_metric(hist, ("loss",), omr_metrics._LOSS_THRESHOLDS, **kwargs)
+        assert linear["eta_severe_s"] is not None and linear["eta_high_s"] is not None
+        with (
+            patch.object(omr_metrics, "_TORCH_AVAILABLE", True),
+            patch.object(omr_metrics, "_torch_predict_at", return_value=4.16),
+        ):
+            damped = omr_metrics._forecast_metric(hist, ("loss",), omr_metrics._LOSS_THRESHOLDS, **kwargs)
+        assert damped["predicted_level"] == "moderate"
+        assert damped["eta_severe_s"] is None and damped["eta_high_s"] is None
+        assert damped["eta_moderate_s"] == 0
+        # Reached later than the straight line says, never sooner
+        hist = _loss_history([i * 0.1 for i in range(9)])
+        with patch.object(omr_metrics, "_TORCH_AVAILABLE", False):
+            line_eta = omr_metrics._forecast_metric(hist, ("loss",), omr_metrics._LOSS_THRESHOLDS, **kwargs)["eta_moderate_s"]
+        with (
+            patch.object(omr_metrics, "_TORCH_AVAILABLE", True),
+            patch.object(omr_metrics, "_torch_predict_at", return_value=1.0),
+        ):
+            damped_eta = omr_metrics._forecast_metric(hist, ("loss",), omr_metrics._LOSS_THRESHOLDS, **kwargs)["eta_moderate_s"]
+        assert line_eta is not None and damped_eta is not None and damped_eta > line_eta
 
     def test_eta_moderate_finite_for_rising_loss(self):
         # Rising from 0.5 % to 1 % in 90 s → must reach moderate (1 %) soon
@@ -3687,6 +3769,24 @@ class TestGetQualityForecast:
             r = self._get(user_client)
         assert r.status_code == 200
         assert r.json() == {}
+
+    def test_rows_bounded_and_not_behind_reports(self, user_client):
+        # 32 interfaces x limit=1000 read 3 times what /metrics/history may,
+        # a few at once could OOM a small VPS. Capped, it no longer takes a
+        # history slot: two 30-day reports answered every forecast 429
+        ifaces = {f"wan{i}": _WAN for i in range(32)}
+        with (
+            patch.object(omr_metrics, "_read_user", return_value=ifaces),
+            patch.object(omr_metrics, "_read_history", return_value={}) as mock_hist,
+        ):
+            assert self._get(user_client, limit=1000).status_code == 200
+            assert mock_hist.call_args.args[3] <= omr_metrics.HISTORY_MAX_ROWS
+            held = [omr_metrics._history_slots.acquire(blocking=False) for _ in range(2)]
+            try:
+                assert self._get(user_client).status_code == 200
+            finally:
+                for _ in held:
+                    omr_metrics._history_slots.release()
 
     def test_returns_entry_per_interface(self, user_client):
         hist = self._make_hist()
@@ -3969,6 +4069,27 @@ class TestTorchPredictAt:
         assert result is not None
 
     @_TORCH_SKIP
+    def test_same_history_same_forecast(self):
+        # a random start per training: the same history gave another
+        # forecast (and ETA) at each request
+        ts, vs = _tp_history([10.0, 14.0, 13.0, 19.0, 18.0, 25.0, 24.0, 31.0])
+        results = {omr_metrics._torch_predict_at(ts, vs, float(_TP_T0 + 400)) for _ in range(3)}
+        assert len(results) == 1
+
+    @_TORCH_SKIP
+    def test_far_horizon_follows_the_damped_trend(self):
+        # the MLP fitted on the values went anywhere past the last sample
+        # (a flat series an hour ahead missed by ~10x WLS's error): far
+        # ahead, only the trend is left, its slope halved each half-life
+        ts, vs = _tp_history([10.0 + 2.0 * i + (3.0 if i % 2 else -3.0) for i in range(20)])
+        hl = 180.0
+        slope, t_mean, v_mean = omr_metrics._wls_params(ts, vs, hl)
+        v_last = slope * (ts[-1] - t_mean) + v_mean
+        expected = v_last + slope * hl / math.log(2)
+        result = omr_metrics._torch_predict_at(ts, vs, ts[-1] + 3600.0, halflife_s=hl)
+        assert abs(result - expected) < 0.01 * expected
+
+    @_TORCH_SKIP
     def test_one_below_min_points_returns_none(self):
         n = omr_metrics._FORECAST_TORCH_MIN_POINTS - 1
         ts, vs = _tp_history([float(i * 5) for i in range(n)])
@@ -4075,10 +4196,12 @@ class TestForecastDispatch:
             omr_metrics._forecast_metric(hist, ("loss",), [(15.0, "severe")], hi_clamp=100.0)
         mock_pa.assert_called()
 
-    def test_predict_congestion_calls_predict_at(self):
+    def test_heuristic_congestion_calls_predict_at(self):
         hist = self._rising_cong_hist()
         with patch.object(omr_metrics, "_predict_at", wraps=omr_metrics._predict_at) as mock_pa:
-            omr_metrics._predict_congestion(hist)
+            # without its timestamp: taken as current, not stale
+            omr_metrics._compute_weights_heuristic({"wan": {**_WAN, "congestion": {"score": 50.0}}},
+                                                   {"wan": hist})
         mock_pa.assert_called()
 
     def test_predict_payload_calls_predict_at(self):
@@ -4102,8 +4225,7 @@ class TestForecastDispatch:
         hist = _history_at(_WAN, [{"latency": float(i * 5)} for i in range(6)])
         with (
             patch.object(omr_metrics, "_TORCH_AVAILABLE", True),
-            patch.object(omr_metrics, "_torch_fit", side_effect=lambda pairs, hl: (None, pairs[-1][0], 1.0)) as fit,
-            patch.object(omr_metrics, "_torch_eval", side_effect=lambda model, t: t),
+            patch.object(omr_metrics, "_torch_fit", side_effect=lambda pairs, hl: (lambda ts: ts)) as fit,
         ):
             with omr_metrics._forecast_request():
                 for horizon in (20, 30, 120, 180, 300, 600):
@@ -4129,14 +4251,17 @@ class TestForecastDispatch:
             )
         assert result["predicted"] == pytest.approx(12.5)
 
-    def test_predict_congestion_torch_result_used_as_predicted_score(self):
+    def test_heuristic_congestion_takes_the_torch_forecast(self):
+        # Last score 50: the forecast 65 is the worse, the one scored
         hist = self._rising_cong_hist()
         with (
             patch.object(omr_metrics, "_TORCH_AVAILABLE", True),
             patch.object(omr_metrics, "_torch_predict_at", return_value=65.0),
         ):
-            result = omr_metrics._predict_congestion(hist)
-        assert result["predicted_score"] == pytest.approx(65.0)
+            forecast = omr_metrics._compute_weights_heuristic(
+                {"wan": {**_WAN, "congestion": {"score": 50.0}}}, {"wan": hist})
+        flat = omr_metrics._compute_weights_heuristic({"wan": {**_WAN, "congestion": {"score": 65.0}}}, {})
+        assert forecast["probs"]["wan"] == pytest.approx(flat["probs"]["wan"])
 
     def test_no_linear_predict_at_called_when_torch_available_and_enough_points(self):
         hist = self._rising_loss_hist()
@@ -4689,13 +4814,13 @@ def _json_backend_files(tmp_path):
     return (
         patch("builtins.open", new=_REAL_OPEN),
         patch("os.replace", new=_REAL_REPLACE),
-        patch.object(omr_metrics, "METRICS_FILE", str(tmp_path / "omr-metrics.json")),
+        patch.object(omr_metrics, "METRICS_DIR", str(tmp_path / "omr-metrics")),
     )
 
 
-def _write_many(metrics_file, username, count):
+def _write_many(metrics_dir, username, count):
     """Child process body for the cross-process JSON write test."""
-    with patch.object(omr_metrics, "METRICS_FILE", metrics_file):
+    with patch.object(omr_metrics, "METRICS_DIR", metrics_dir):
         backend = omr_metrics.JSONBackend()
         for i in range(count):
             # fresh: an entry over a day old is evicted
@@ -4707,53 +4832,58 @@ class TestJSONBackendHardening:
         a, b, c = _json_backend_files(tmp_path)
         with a, b, c:
             assert omr_metrics.JSONBackend().write_interface("alice", _WAN) is True
-        metrics_file = tmp_path / "omr-metrics.json"
-        assert os.stat(metrics_file).st_mode & 0o777 == 0o600
-        assert os.stat(str(metrics_file) + ".lock").st_mode & 0o777 == 0o600
-        assert sorted(os.listdir(tmp_path)) == ["omr-metrics.json", "omr-metrics.json.lock"]
+        metrics_dir = tmp_path / "omr-metrics"
+        assert os.stat(metrics_dir).st_mode & 0o777 == 0o700
+        assert os.stat(metrics_dir / "alice.json").st_mode & 0o777 == 0o600
+        assert os.stat(metrics_dir / "alice.json.lock").st_mode & 0o777 == 0o600
+        assert sorted(os.listdir(metrics_dir)) == ["alice.json", "alice.json.lock"]
 
     def test_writes_from_two_processes_are_not_lost(self, tmp_path):
         import multiprocessing
-        metrics_file = str(tmp_path / "omr-metrics.json")
+        metrics_dir = str(tmp_path / "omr-metrics")
         ctx = multiprocessing.get_context("fork")
         with (
             patch("builtins.open", new=_REAL_OPEN),
             patch("os.replace", new=_REAL_REPLACE),
         ):
-            procs = [ctx.Process(target=_write_many, args=(metrics_file, user, 25))
+            procs = [ctx.Process(target=_write_many, args=(metrics_dir, user, 25))
                      for user in ("alice", "bob")]
             for proc in procs:
                 proc.start()
             for proc in procs:
                 proc.join(60)
             assert all(proc.exitcode == 0 for proc in procs)
-            with patch.object(omr_metrics, "METRICS_FILE", metrics_file):
+            with patch.object(omr_metrics, "METRICS_DIR", metrics_dir):
                 data = omr_metrics.JSONBackend().read_all()
         assert len(data["alice"]) == 25
         assert len(data["bob"]) == 25
 
     def test_corrupt_file_is_kept_aside_not_overwritten(self, tmp_path):
-        metrics_file = tmp_path / "omr-metrics.json"
-        metrics_file.write_text('{"bob": {"wan": {"interface": "wan"')   # half-written
+        metrics_dir = tmp_path / "omr-metrics"
+        metrics_dir.mkdir()
+        metrics_file = metrics_dir / "alice.json"
+        metrics_file.write_text('{"wan": {"interface": "wan"')   # half-written
         a, b, c = _json_backend_files(tmp_path)
         with a, b, c:
-            assert omr_metrics.JSONBackend().write_interface("alice", _WAN) is True
-        aside = [name for name in os.listdir(tmp_path) if ".corrupt." in name]
+            assert omr_metrics.JSONBackend().write_interface("alice", {**_WAN2, "timestamp": int(time.time())}) is True
+        aside = [name for name in os.listdir(metrics_dir) if ".corrupt." in name]
         assert len(aside) == 1
-        assert (tmp_path / aside[0]).read_text() == '{"bob": {"wan": {"interface": "wan"'
-        assert list(json.loads(metrics_file.read_text())) == ["alice"]
+        assert (metrics_dir / aside[0]).read_text() == '{"wan": {"interface": "wan"'
+        assert list(json.loads(metrics_file.read_text())) == ["wan2"]
 
     def test_unreadable_file_refuses_the_write(self, tmp_path):
-        metrics_file = tmp_path / "omr-metrics.json"
-        metrics_file.write_text('{"bob": {}}')
+        (tmp_path / "omr-metrics").mkdir()
+        metrics_file = tmp_path / "omr-metrics" / "alice.json"
+        metrics_file.write_text('{"wan": {}}')
         backend = omr_metrics.JSONBackend()
         a, b, c = _json_backend_files(tmp_path)
         with a, b, c, patch.object(backend, "_load", side_effect=PermissionError("denied")):
             assert backend.write_interface("alice", _WAN) is False
-        assert metrics_file.read_text() == '{"bob": {}}'
+        assert metrics_file.read_text() == '{"wan": {}}'
 
     def test_non_object_json_reads_as_empty(self, tmp_path):
-        (tmp_path / "omr-metrics.json").write_text("[1, 2]")
+        (tmp_path / "omr-metrics").mkdir()
+        (tmp_path / "omr-metrics" / "alice.json").write_text("[1, 2]")
         a, b, c = _json_backend_files(tmp_path)
         with a, b, c:
             assert omr_metrics.JSONBackend().read_all() == {}

@@ -236,7 +236,15 @@ EOF
 }
 
 ADMIN_TOKEN=""
-if ADMIN_TOKEN=$(_read_saved_token) && [ -n "$ADMIN_TOKEN" ]; then
+# A token InfluxDB no longer knows (its data wiped, or reinstalled) is
+# bootstrapped again as a missing one: used as is, the database step died
+# on its 401, and RESET_DATA only helped without a saved token.
+if ADMIN_TOKEN=$(_read_saved_token) && [ -n "$ADMIN_TOKEN" ] \
+        && ! INFLUXDB3_AUTH_TOKEN="$ADMIN_TOKEN" influxdb3 show databases --host "$INFLUX_HOST" >/dev/null 2>&1; then
+    log "WARNING: InfluxDB refuses the admin token saved in ${CREDS_FILE}, bootstrapping a new one"
+    ADMIN_TOKEN=""
+fi
+if [ -n "$ADMIN_TOKEN" ]; then
     log "Using existing admin token from ${CREDS_FILE}"
 else
     step "Bootstrapping admin token..."

@@ -75,6 +75,10 @@ BGP_INTERVAL = 10
 # Consecutive get_status failures before every route is withdrawn: one
 # control socket timeout must not flap all the announcements
 MQVPN_FAILURES_MAX = 3
+# Rounds before the same refused config is tried again (5 min): BIRD down
+# or refusing it, every round rewrote it, reloaded the nft table and logged,
+# 8640 warnings a day. A changed config is tried at once.
+APPLY_RETRY_ROUNDS = 30
 
 # fullmatch: with match, '$' also took a trailing newline into BIRD's config
 _NAME_RE = re.compile(r'[A-Za-z0-9_]{1,32}')
@@ -87,6 +91,7 @@ _vps_addresses = None    # every address of the VPS's interfaces, as str
 _task = None
 _leader_fd = None
 _applied = None
+_failed = None           # (the config _apply refused, rounds before retrying it)
 _mqvpn_failures = 0
 
 
@@ -278,7 +283,7 @@ def _leader():
 
 
 def sync_once():
-    global _applied, _mqvpn_failures
+    global _applied, _failed, _mqvpn_failures
     if not os.path.isfile(BGP_FILE) or not _leader():
         return
     connected = _connected_users()
@@ -296,9 +301,16 @@ def sync_once():
     wanted = (render_bird(cfg, active), render_nft(active))
     # nftables.service restarts omr-admin on a ruleset reload (its drop-in),
     # so _applied is reset whenever the table was flushed
-    if wanted != _applied and _apply(*wanted):
-        _applied = wanted
+    if wanted == _applied:
+        return
+    if _failed is not None and _failed[0] == wanted and _failed[1] > 0:
+        _failed = (wanted, _failed[1] - 1)
+        return
+    if _apply(*wanted):
+        _applied, _failed = wanted, None
         LOG.info("omr_bgp: %d route(s) announced", len(active))
+    else:
+        _failed = (wanted, APPLY_RETRY_ROUNDS)
 
 
 async def _loop():

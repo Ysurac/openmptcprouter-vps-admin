@@ -275,7 +275,11 @@ class TestSyncSsGoUsersOnlyUsers:
             patch("builtins.open", side_effect=_open_with(upsks=_UPSKS_TWO, xray=_XRAY_EMPTY, mqvpn=_MQVPN_EMPTY)),
             patch.object(omr_admin, "xray_add_user") as mock_xray,
             patch.object(omr_admin, "add_mqvpn") as mock_mqvpn,
+            patch.object(omr_admin, "remove_ss_go_user", return_value=True) as mock_remove,
         ):
             omr_admin.sync_ss_go_users()
         mock_xray.assert_not_called()
         mock_mqvpn.assert_not_called()
+        # alice is no user any more: her uPSK still let her router in. bob's
+        # suspension keeps his own (put back when he is enabled again).
+        mock_remove.assert_called_once_with("alice")

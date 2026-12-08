@@ -37,7 +37,7 @@ ALGORITHM = "HS256"
 MOCK_CONFIG = {
     "port": 65500,
     "secret_key": SECRET_KEY,
-    "gre_tunnels": False,   # skip add_gre_tunnels() at import time
+    "gre_tunnels": False,   # skip add_gre_tunnels() at startup (_startup_sync)
     "users": [
         {
             "admin": {
@@ -156,7 +156,21 @@ try:
     _spec = importlib.util.spec_from_file_location("omr_admin", _module_path)
     omr_admin = importlib.util.module_from_spec(_spec)
     sys.modules["omr_admin"] = omr_admin
-    _spec.loader.exec_module(omr_admin)
+    # The startup code (nft chains, 6in4 tunnels...) ran at import: as root
+    # on a VPS it rebuilt the real nft chains from MOCK_CONFIG and stopped
+    # and removed the real router's 6in4 tunnel
+    with (
+        patch("subprocess.run", return_value=MagicMock(returncode=0, stdout="", stderr="")),
+        patch("subprocess.check_output", return_value=b""),
+        patch("subprocess.check_call", return_value=0),
+        patch("subprocess.call", return_value=0),
+        patch("subprocess.Popen", side_effect=OSError("no process at import in tests")),
+        patch("os.system", return_value=0),
+        patch("os.popen", side_effect=lambda *a, **k: io.StringIO("")),
+        patch("os.remove"),
+        patch("os.unlink"),
+    ):
+        _spec.loader.exec_module(omr_admin)
 finally:
     builtins.open = _REAL_OPEN
 

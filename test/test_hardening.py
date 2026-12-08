@@ -424,7 +424,7 @@ class TestAddUserChecks:
             patch("omr_admin.proxy_isolate_reverse_tunnels"),
             patch("omr_admin._mutate_omr_config"),
             patch("omr_admin.add_glorytun_tcp", side_effect=OSError("disk full")),
-            patch("omr_admin._teardown_user") as teardown,
+            patch("omr_admin._teardown_user", return_value=[]) as teardown,
         ):
             r = admin_client.post("/add_user", json={"username": "new", "userid": 9})
         assert r.json() == {"result": "error", "reason": "User creation failed", "route": "add_user"}
@@ -439,7 +439,7 @@ class TestAddUserChecks:
                                                                 "/etc/shadowsocks-go/server.json")),
             patch("omr_admin.add_ss_user", return_value=65131),
             patch("omr_admin.add_ss_go_user", side_effect=OSError("ss-go down")),
-            patch("omr_admin._teardown_user") as teardown,
+            patch("omr_admin._teardown_user", return_value=[]) as teardown,
         ):
             r = admin_client.post("/add_user", json={"username": "new"})
         assert r.json()["reason"] == "User creation failed"
@@ -959,7 +959,7 @@ class TestWireGuardInterface:
             patch("omr_admin._wg_syncconf") as sync,
             patch("omr_admin.shorewall_add_port", return_value=None) as add,
         ):
-            assert omr_admin._write_wireguard_conf(config)
+            assert omr_admin._write_wireguard_conf(config, ["wireguard"])
         return out.getvalue(), sync.call_args.args[0], add
 
     def test_interface_kept(self):
@@ -2587,7 +2587,7 @@ class TestDisabledUserAccess:
             patch("omr_admin._atomic_write_text", side_effect=lambda p, t, **k: written.update({p: t})),
             patch("omr_admin._wg_syncconf"),
         ):
-            omr_admin._write_wireguard_conf(config)
+            omr_admin._write_wireguard_conf(config, ["wireguard"])
         text = written["/etc/wireguard/wg0.conf"]
         assert "10.255.247.2" in text and "10.255.247.9" not in text
 
@@ -2789,7 +2789,7 @@ class TestReviewFixes20261014:
     def test_remove_user_purges_its_metrics(self, admin_client):
         metrics = MagicMock()
         with (
-            patch("omr_admin._teardown_user"),
+            patch("omr_admin._teardown_user", return_value=[]),
             patch.object(omr_admin, "_omr_metrics_router", metrics),
         ):
             r = admin_client.post("/remove_user", json={"username": "readonly"})
@@ -2801,7 +2801,7 @@ class TestReviewFixes20261014:
         metrics = MagicMock()
         metrics.purge_user.side_effect = lambda u: depths.append(getattr(omr_admin._omr_config_lock_state, "depth", 0))
         with (
-            patch("omr_admin._teardown_user"),
+            patch("omr_admin._teardown_user", return_value=[]),
             patch.object(omr_admin, "_omr_metrics_router", metrics),
         ):
             admin_client.post("/remove_user", json={"username": "readonly"})
@@ -3326,9 +3326,9 @@ class TestAccessReconciliationRetries:
             patch('omr_admin._wg_syncconf', side_effect=[False, True]) as sync,
         ):
             config = {'users': [{'readonly': {'wireguard_peers': []}}]}
-            assert omr_admin._write_wireguard_conf(config) is False
+            assert omr_admin._write_wireguard_conf(config, ["wireguard"]) is False
             desired = files['/etc/wireguard/wg0.conf']
-            assert omr_admin._write_wireguard_conf(config) is True
+            assert omr_admin._write_wireguard_conf(config, ["wireguard"]) is True
             assert files['/etc/wireguard/wg0.conf'] == desired
             assert sync.call_count == 2
             assert sync.call_args_list[0] == sync.call_args_list[1]

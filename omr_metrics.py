@@ -134,6 +134,7 @@ import re
 import tempfile
 import threading
 import time
+import urllib.parse
 import urllib.request
 import urllib.error
 from typing import Annotated, Optional, Dict
@@ -149,6 +150,9 @@ LOG = logging.getLogger('uvicorn.error')
 try:
     import torch
     import torch.nn as nn
+    # The tensors here are tiny (a few hundred values): spreading each op over
+    # every core costs more than it computes, and the workers fight for them
+    torch.set_num_threads(1)
     _TORCH_AVAILABLE = True
 except ImportError:
     _TORCH_AVAILABLE = False
@@ -158,6 +162,8 @@ except Exception as _torch_exc:  # pylint: disable=broad-except
     LOG.warning("omr_metrics: PyTorch unusable (%s), decision engine disabled", _torch_exc)
     _TORCH_AVAILABLE = False
 
+METRICS_DIR = '/etc/openmptcprouter-vps-admin/omr-metrics'
+# The JSON backend's former single file, every router in it: removed at start
 METRICS_FILE = '/etc/openmptcprouter-vps-admin/omr-metrics.json'
 OMR_CONFIG_FILE = '/etc/openmptcprouter-vps-admin/omr-admin-config.json'
 OMR_CONFIG_LOCK_FILE = os.path.join(os.path.dirname(OMR_CONFIG_FILE), '.omr-admin-config.lock')
@@ -556,22 +562,30 @@ def _record_purge(username: str) -> None:
 
 
 class JSONBackend:
-    """Stores the latest interface metrics per user in a single JSON file."""
+    """Stores the latest interface metrics of each user in its own JSON file,
+    METRICS_DIR/<user>.json. With one file for every router, each POST read,
+    rewrote and fsynced all of them, one at a time across the workers, and
+    each decision poll parsed them all."""
 
-    # The thread lock covers the threads of one worker, the flock on
-    # METRICS_FILE.lock the other uvicorn workers doing the same
+    # The thread lock covers the threads of one worker, the flock on the
+    # user's <file>.lock the other uvicorn workers doing the same
     # read-modify-write.
     _lock = threading.Lock()
 
-    def _load(self) -> dict:
+    @staticmethod
+    def _path(username: str) -> str:
+        return os.path.join(METRICS_DIR, urllib.parse.quote(username, safe='') + '.json')
+
+    @staticmethod
+    def _load(path: str) -> dict:
         """Return the stored data, {} only when the file does not exist yet.
 
         Raises ValueError when the content is corrupt and OSError when it
         cannot be read, so a writer can tell them apart from "no data".
         """
-        if not os.path.isfile(METRICS_FILE):
+        if not os.path.isfile(path):
             return {}
-        with open(METRICS_FILE) as f:
+        with open(path) as f:
             data = json.load(f)
         if not isinstance(data, dict):
             raise ValueError("top-level JSON value is not an object")
@@ -579,19 +593,31 @@ class JSONBackend:
 
     def read_all(self) -> dict:
         try:
-            return self._load()
-        except Exception as exc:
-            LOG.debug("omr_metrics JSON: read error: %s", exc)
+            names = os.listdir(METRICS_DIR)
+        except OSError:
             return {}
+        data = {}
+        for name in names:
+            if name.endswith('.json'):
+                user = urllib.parse.unquote(name[:-len('.json')])
+                ifaces = self.read_user(user)
+                if ifaces:
+                    data[user] = ifaces
+        return data
 
     def interfaces(self, username: str) -> list:
         """Interfaces of *username* seen in the last day, as InfluxDB's."""
-        cutoff = time.time() - self._MAX_AGE_S
-        return [iface for iface, p in self.read_user(username).items()
-                if isinstance(p, dict) and isinstance(p.get("timestamp"), (int, float)) and p["timestamp"] >= cutoff]
+        return list(self.read_user(username))
 
     def read_user(self, username: str) -> dict:
-        return self.read_all().get(username, {})
+        try:
+            data = self._load(self._path(username))
+        except Exception as exc:
+            LOG.debug("omr_metrics JSON: read error: %s", exc)
+            return {}
+        # A router that stopped posting rewrites its file no more
+        self._evict_stale(data)
+        return data
 
     def read_history(self, username: str, interface: Optional[str],
                      since_seconds: int, limit: int):
@@ -622,66 +648,65 @@ class JSONBackend:
         }
 
     # The latest snapshot only, of the last day as InfluxDB's (its
-    # _LATEST_WINDOW): an interface a router no longer has, or a removed
-    # user, was kept for good, and 32 interfaces seen once filled a user's
-    # allowance (MAX_INTERFACES_PER_USER) for good.
+    # _LATEST_WINDOW): an interface a router no longer has was kept for good,
+    # and 32 interfaces seen once filled a user's allowance
+    # (MAX_INTERFACES_PER_USER) for good.
     _MAX_AGE_S = 86400
 
-    def _evict_stale(self, data: dict, keep=None) -> None:
+    def _evict_stale(self, ifaces: dict, keep=None) -> None:
         cutoff = time.time() - self._MAX_AGE_S
-        for user in list(data):
-            ifaces = data[user]
-            if not isinstance(ifaces, dict):
-                del data[user]
+        for iface in list(ifaces):
+            if iface == keep:
                 continue
-            for iface in list(ifaces):
-                if (user, iface) == keep:
-                    continue
-                ts = ifaces[iface].get("timestamp") if isinstance(ifaces[iface], dict) else None
-                if not isinstance(ts, (int, float)) or ts < cutoff:
-                    del ifaces[iface]
-            if not ifaces:
-                del data[user]
+            ts = ifaces[iface].get("timestamp") if isinstance(ifaces[iface], dict) else None
+            if not isinstance(ts, (int, float)) or ts < cutoff:
+                del ifaces[iface]
 
     def write_interface(self, username: str, payload: dict):
-        with self._lock, _file_lock(METRICS_FILE + '.lock'):
+        path = self._path(username)
+        try:
+            os.makedirs(METRICS_DIR, mode=0o700, exist_ok=True)
+        except OSError as exc:
+            LOG.error("omr_metrics JSON: cannot create %s (%s), write refused", METRICS_DIR, exc)
+            return False
+        with self._lock, _file_lock(path + '.lock'):
             try:
-                data = self._load()
+                data = self._load(path)
             except ValueError as exc:
-                # Rewriting would keep only this user's data: set the corrupt
-                # file aside for recovery and start a new one.
-                aside = '{}.corrupt.{}'.format(METRICS_FILE, int(time.time()))
+                # Rewriting would lose what it held: set the corrupt file
+                # aside for recovery and start a new one.
+                aside = '{}.corrupt.{}'.format(path, int(time.time()))
                 try:
-                    os.replace(METRICS_FILE, aside)
+                    os.replace(path, aside)
                 except OSError as move_exc:
                     LOG.error("omr_metrics JSON: %s is corrupt (%s) and cannot be moved "
-                              "aside (%s), write refused", METRICS_FILE, exc, move_exc)
+                              "aside (%s), write refused", path, exc, move_exc)
                     return False
                 LOG.error("omr_metrics JSON: %s was corrupt (%s), kept as %s",
-                          METRICS_FILE, exc, aside)
+                          path, exc, aside)
                 data = {}
             except OSError as exc:
                 LOG.error("omr_metrics JSON: cannot read %s (%s), write refused",
-                          METRICS_FILE, exc)
+                          path, exc)
                 return False
-            data.setdefault(username, {})[payload["interface"]] = payload
-            self._evict_stale(data, keep=(username, payload["interface"]))
-            return self._save(data)
+            data[payload["interface"]] = payload
+            self._evict_stale(data, keep=payload["interface"])
+            return self._save(path, data)
 
-    def _save(self, data: dict) -> bool:
-        """Replace METRICS_FILE with *data*, under the caller's locks."""
+    @staticmethod
+    def _save(path: str, data: dict) -> bool:
+        """Replace *path* with *data*, under the caller's locks."""
         tmp = None
         try:
-            # Unique 0600 temp file: the data holds every router's WAN
+            # Unique 0600 temp file: the data holds the router's WAN
             # addresses, and a fixed name would be shared by the workers.
-            fd, tmp = tempfile.mkstemp(prefix=os.path.basename(METRICS_FILE) + '.',
-                                       suffix='.tmp',
-                                       dir=os.path.dirname(METRICS_FILE) or '.')
+            fd, tmp = tempfile.mkstemp(prefix=os.path.basename(path) + '.',
+                                       suffix='.tmp', dir=os.path.dirname(path))
             with os.fdopen(fd, 'w') as f:
                 json.dump(data, f, indent=4)
                 f.flush()
                 os.fsync(f.fileno())
-            os.replace(tmp, METRICS_FILE)
+            os.replace(tmp, path)
             tmp = None
             return True
         except Exception as exc:
@@ -694,15 +719,15 @@ class JSONBackend:
 
     def purge_user(self, username: str) -> None:
         """Drop *username*'s snapshot (see purge_user)."""
-        with self._lock, _file_lock(METRICS_FILE + '.lock'):
+        path = self._path(username)
+        with self._lock, _file_lock(path + '.lock'):
             try:
-                data = self._load()
-            except (OSError, ValueError) as exc:
-                LOG.error("omr_metrics JSON: cannot read %s (%s), %s not purged",
-                          METRICS_FILE, exc, username)
-                return
-            if data.pop(username, None) is not None:
-                self._save(data)
+                os.remove(path)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                LOG.error("omr_metrics JSON: cannot remove %s (%s), %s not purged",
+                          path, exc, username)
 
 
 _influx_warned = {"ts": 0.0}
@@ -1282,7 +1307,12 @@ def _init_backend():
     except Exception as exc:
         LOG.debug("omr_metrics: config read: %s", exc)
 
-    LOG.info("omr_metrics: JSON backend at %s", METRICS_FILE)
+    # Its snapshots come back at each router's next POST, and it held every
+    # router's WAN addresses
+    for stale in (METRICS_FILE, METRICS_FILE + '.lock'):
+        with contextlib.suppress(OSError):
+            os.remove(stale)
+    LOG.info("omr_metrics: JSON backend in %s", METRICS_DIR)
     return JSONBackend()
 
 
@@ -1606,10 +1636,6 @@ _PREDICTABLE: list = [
     (("signal",     "quality"),0.0,  100.0,  600.0),   # very slow
 ]
 
-# Public name kept for backward compatibility.
-PREDICTABLE_FIELDS: list = [path for path, _, _, _ in _PREDICTABLE]
-
-
 # ---------------------------------------------------------------------------
 # Congestion levels and predictive forecast
 # ---------------------------------------------------------------------------
@@ -1621,98 +1647,6 @@ _CONGESTION_LEVELS = [
     (25.0, "low"),
     (0.0,  "none"),
 ]
-
-
-def _congestion_level(score: float) -> str:
-    for threshold, level in _CONGESTION_LEVELS:
-        if score >= threshold:
-            return level
-    return "none"
-
-
-def _predict_congestion(history: list, horizon_s: int = 300,
-                        halflife_s: float = 120.0) -> dict:
-    """Return a congestion forecast dict for one interface.
-
-    Keys: current_score, current_level, predicted_score, predicted_level,
-          trend (rising|stable|falling), slope_per_min,
-          eta_moderate_s, eta_high_s, eta_severe_s (seconds to threshold, None if never),
-          confidence (high|medium|low|none).
-    halflife_s: EWL decay half-life (default 120 s — congestion is fast-changing).
-    """
-    timestamps: list = []
-    scores: list = []
-    for p in history:
-        ts = p.get("timestamp")
-        cong = (p.get("congestion") or {}).get("score")
-        if ts is not None and cong is not None:
-            timestamps.append(float(ts))
-            scores.append(float(cong))
-
-    now = timestamps[-1] if timestamps else time.time()
-    current_score = round(scores[-1], 1) if scores else None
-    current_level = _congestion_level(current_score) if current_score is not None else "unknown"
-
-    if len(timestamps) < 2:
-        return {
-            "current_score": current_score,
-            "current_level": current_level,
-            "predicted_score": current_score,
-            "predicted_level": current_level,
-            "trend": "stable",
-            "slope_per_min": 0.0,
-            "eta_moderate_s": None,
-            "eta_high_s": None,
-            "eta_severe_s": None,
-            "confidence": "none",
-        }
-
-    predicted_raw = _predict_at(timestamps, scores, now + horizon_s,
-                                halflife_s=halflife_s)
-    predicted_score = round(max(0.0, min(100.0, predicted_raw)), 1)
-    predicted_level = _congestion_level(predicted_score)
-
-    slope = _weighted_slope(timestamps, scores, halflife_s=halflife_s)   # score / second
-    slope_per_min = round((slope or 0.0) * 60.0, 3)
-
-    if abs(slope_per_min) < 0.5:
-        trend = "stable"
-    elif slope_per_min > 0:
-        trend = "rising"
-    else:
-        trend = "falling"
-
-    def _eta(threshold: float) -> Optional[int]:
-        if current_score is None:
-            return None
-        if current_score >= threshold:
-            return 0
-        if not slope or slope <= 0:
-            return None
-        secs = (threshold - current_score) / slope
-        return round(secs) if secs <= 86400 else None
-
-    n = len(timestamps)
-    age_s = now - min(timestamps)
-    if n >= 5 and age_s >= 120:
-        confidence = "high"
-    elif n >= 3:
-        confidence = "medium"
-    else:
-        confidence = "low"
-
-    return {
-        "current_score": current_score,
-        "current_level": current_level,
-        "predicted_score": predicted_score,
-        "predicted_level": predicted_level,
-        "trend": trend,
-        "slope_per_min": slope_per_min,
-        "eta_moderate_s": _eta(50.0),
-        "eta_high_s": _eta(75.0),
-        "eta_severe_s": _eta(90.0),
-        "confidence": confidence,
-    }
 
 
 def _wls_params(ts_seq: tuple, vs_seq: tuple,
@@ -1762,17 +1696,10 @@ _FORECAST_TORCH_MIN_POINTS: int = 5
 
 def _torch_predict_at(timestamps: list, values: list, target_ts: float,
                       halflife_s: float = PREDICT_HALFLIFE_S) -> Optional[float]:
-    """Neural-network forecast using a small MLP with exponential sample weighting.
-
-    Trains a tiny 1→16→8→1 MLP on the (timestamp, value) history for 100 Adam
-    steps, then evaluates at *target_ts*.  Returns None when fewer than
-    _FORECAST_TORCH_MIN_POINTS valid samples are available so the caller can
-    fall back to the linear estimator.
-
-    Timestamps are normalised relative to the latest sample and *halflife_s* so
-    the optimiser operates on well-conditioned inputs regardless of metric scale.
-    The MLP can capture non-linear trends (e.g. exponential growth) that WLS
-    misses; L2 regularisation prevents wild extrapolation with short histories.
+    """Forecast at *target_ts*: the weighted linear trend of _linear_predict_at
+    plus a small MLP correction for what the line misses (see _torch_fit).
+    Returns None when fewer than _FORECAST_TORCH_MIN_POINTS valid samples are
+    available so the caller can fall back to the linear estimator.
     """
     pairs = [
         (float(t), float(v))
@@ -1788,13 +1715,12 @@ def _torch_predict_at(timestamps: list, values: list, target_ts: float,
     # trained their own (from another random start, so they disagreed)
     models = getattr(_forecast_ctx, "models", None)
     key = (tuple(pairs), hl)
-    if models is not None and key in models:
-        model, t_ref, v_scale = models[key]
-    else:
-        model, t_ref, v_scale = _torch_fit(pairs, hl)
+    predict = models.get(key) if models is not None else None
+    if predict is None:
+        predict = _torch_fit(pairs, hl)
         if models is not None:
-            models[key] = (model, t_ref, v_scale)
-    return _torch_eval(model, (target_ts - t_ref) / hl) * v_scale
+            models[key] = predict
+    return predict(target_ts)
 
 
 def _torch_eval(model, t_norm: float) -> float:
@@ -1802,22 +1728,42 @@ def _torch_eval(model, t_norm: float) -> float:
         return model(torch.tensor([[t_norm]], dtype=torch.float32)).item()
 
 
-def _torch_fit(pairs: list, hl: float) -> tuple:
-    """(model, t_ref, v_scale) of the MLP of _torch_predict_at trained on
-    *pairs* (timestamp, value)."""
-    ts_arr = [p[0] for p in pairs]
-    vs_arr = [p[1] for p in pairs]
+def _torch_fit(pairs: list, hl: float):
+    """Forecast function (target_ts -> value) of *pairs* (timestamp, value).
 
-    t_ref = ts_arr[-1]
-    v_scale = max(abs(sum(vs_arr) / len(vs_arr)), 1e-9)
-
+    The weighted linear trend of _linear_predict_at, damped past the last
+    sample (its slope halved at each half-life, so it adds slope * hl / ln 2
+    at most), plus a 1→16→8→1 MLP fitted on what the line leaves (the
+    curvature), standardized. The MLP was fitted on the past only and its tanh
+    goes flat past the last sample, wherever the series heads: its correction
+    is halved at each half-life of horizon too.
+    Backtest (synthetic latency-like series): the former MLP, fitted on the
+    values themselves, missed by 2 to 10 times WLS's error past 5 min; this
+    one beats WLS at every horizon, by ~40% an hour ahead (spikes, steps and
+    load cycles revert), but undershoots a steady drift that lasts an hour.
+    """
+    ts_seq, vs_seq = zip(*pairs)
+    slope, t_mean, v_mean = _wls_params(ts_seq, vs_seq, hl)
+    t_ref = max(ts_seq)
+    v_ref = slope * (t_ref - t_mean) + v_mean
     decay = math.log(2) / hl
+
+    def trend(ts: float) -> float:
+        if ts <= t_ref:
+            return slope * (ts - t_mean) + v_mean
+        return v_ref + slope / decay * (1.0 - 0.5 ** ((ts - t_ref) / hl))
+
+    resid = [v - trend(t) for t, v in zip(ts_seq, vs_seq)]
+    r_std = math.sqrt(sum(r * r for r in resid) / len(resid))
+    if r_std <= 1e-9 * max(1.0, abs(v_mean)):
+        return trend   # on the line: nothing left to learn
+
     t_norm = torch.tensor(
-        [(t - t_ref) / hl for t in ts_arr], dtype=torch.float32
+        [(t - t_ref) / hl for t in ts_seq], dtype=torch.float32
     ).unsqueeze(1)
-    v_norm = torch.tensor([v / v_scale for v in vs_arr], dtype=torch.float32)
+    r_norm = torch.tensor([r / r_std for r in resid], dtype=torch.float32)
     weights = torch.tensor(
-        [math.exp(-decay * (t_ref - t)) for t in ts_arr], dtype=torch.float32
+        [math.exp(-decay * (t_ref - t)) for t in ts_seq], dtype=torch.float32
     )
 
     model = nn.Sequential(
@@ -1825,16 +1771,34 @@ def _torch_fit(pairs: list, hl: float) -> tuple:
         nn.Linear(16, 8), nn.Tanh(),
         nn.Linear(8, 1),
     )
-    optimizer = torch.optim.Adam(model.parameters(), lr=0.05)
+    # A fixed start, as nn.Linear's default but from our own generator (the
+    # global one is shared with the decision model's dropout): the same
+    # history always gives the same forecast and ETA
+    gen = torch.Generator().manual_seed(0)
+    with torch.no_grad():
+        for layer in model:
+            if isinstance(layer, nn.Linear):
+                bound = 1.0 / math.sqrt(layer.in_features)
+                layer.weight.uniform_(-bound, bound, generator=gen)
+                layer.bias.uniform_(-bound, bound, generator=gen)
+    # Full batch and a few hundred values: LBFGS converges in 20 iterations,
+    # ~4x less CPU than the 100 Adam steps for about the same error
+    optimizer = torch.optim.LBFGS(model.parameters(), max_iter=20,
+                                  line_search_fn="strong_wolfe")
 
-    for _ in range(100):
+    def closure():
         optimizer.zero_grad()
         pred = model(t_norm).squeeze(1)
         l2 = sum(p.pow(2).sum() for p in model.parameters()) * 1e-4
-        loss = (weights * (pred - v_norm).pow(2)).mean() + l2
+        loss = (weights * (pred - r_norm).pow(2)).mean() + l2
         loss.backward()
-        optimizer.step()
-    return model, t_ref, v_scale
+        return loss
+    optimizer.step(closure)
+
+    def predict(target_ts: float) -> float:
+        dt = (target_ts - t_ref) / hl
+        return trend(target_ts) + _torch_eval(model, dt) * r_std * 0.5 ** max(dt, 0.0)
+    return predict
 
 
 # Each torch forecast trains a small MLP per metric and interface (once per
@@ -1850,7 +1814,11 @@ _forecast_ctx = threading.local()
 # /metrics/history and /metrics/report read up to days of rows (30 s each
 # query at most): a few at once took every thread asyncio.to_thread has
 # (min(32, cpu + 4)), every router's POST /metrics waiting behind them.
+# Not /metrics/quality/forecast: its rows are capped by HISTORY_MAX_ROWS and
+# its torch work by _forecast_slots, and two 30-day reports answered it 429.
 _history_slots = threading.BoundedSemaphore(2)
+# Rows of ~6 KB one history request reads at most, all interfaces together
+HISTORY_MAX_ROWS = 10000
 
 
 def _history_slot(func, *args):
@@ -1862,6 +1830,11 @@ def _history_slot(func, *args):
         return func(*args)
     finally:
         _history_slots.release()
+
+
+def _torch_forecast_on() -> bool:
+    """True if _predict_at may use torch in this thread."""
+    return _TORCH_AVAILABLE and getattr(_forecast_ctx, "torch", True)
 
 
 @contextlib.contextmanager
@@ -1895,7 +1868,7 @@ def _predict_at(timestamps: list, values: list, target_ts: float,
                 halflife_s: float = PREDICT_HALFLIFE_S) -> Optional[float]:
     """Forecast dispatcher: uses torch when available and history is sufficient,
     otherwise falls back to exponentially weighted linear regression."""
-    if _TORCH_AVAILABLE and getattr(_forecast_ctx, "torch", True):
+    if _torch_forecast_on():
         result = _torch_predict_at(timestamps, values, target_ts, halflife_s)
         if result is not None:
             return result
@@ -1987,6 +1960,10 @@ def _forecast_metric(history: list, path: tuple, thresholds: list,
 
     # ETA for severe / high / moderate levels only
     eta_levels = [(t, n) for t, n in thresholds if n in ("severe", "high", "moderate")]
+    # As "predicted": the torch forecast's trend is damped past the last
+    # sample (_torch_fit). The straight line's ETA said severe in 26 min
+    # while the same answer predicted moderate an hour ahead.
+    damped = _torch_forecast_on() and len(timestamps) >= _FORECAST_TORCH_MIN_POINTS
 
     def _eta(threshold: float) -> Optional[int]:
         if current is None:
@@ -1997,10 +1974,22 @@ def _forecast_metric(history: list, path: tuple, thresholds: list,
             return 0
         if len(timestamps) < 2:
             return None
-        slope = _weighted_slope(timestamps, values, halflife_s=hl)
+        slope, t_mean, v_mean = _wls_params(tuple(timestamps), tuple(values), hl)
         if not slope or slope <= 0:
             return None
-        secs = (threshold - current) / slope
+        # From the line at the last sample, where "predicted" starts too: from
+        # the sample itself, a spike above the line gave high in 157 s while
+        # the forecast 300 s ahead was moderate
+        start = slope * (timestamps[-1] - t_mean) + v_mean
+        if damped:
+            # It adds slope * hl / ln 2 at most: a threshold past that is
+            # never reached
+            frac = (threshold - start) * math.log(2) / (slope * hl)
+            if frac >= 1.0:
+                return None
+            secs = -hl * math.log2(1.0 - frac) if frac > 0 else 0.0
+        else:
+            secs = max(0.0, (threshold - start) / slope)
         return round(secs) if secs <= 86400 else None
 
     base: dict = {
@@ -2089,7 +2078,7 @@ def _extract_trend_features(history: list) -> list:
 
 
 def _predict_payload(history: list, horizon_seconds: int = 300) -> dict:
-    """Return a copy of the latest payload with PREDICTABLE_FIELDS replaced by
+    """Return a copy of the latest payload with the _PREDICTABLE fields replaced by
     exponentially weighted linear extrapolations *horizon_seconds* into the future.
 
     Each history entry must carry a 'timestamp' (Unix seconds) field; entries
@@ -2806,13 +2795,6 @@ def _save_model(model):
                 os.unlink(tmp)
 
 
-def _safe_float(v: float, default: float = 0.0) -> float:
-    """Return v rounded to 4 decimal places, or default when v is nan or ±inf."""
-    if math.isnan(v) or math.isinf(v):
-        return default
-    return round(v, 4)
-
-
 def _cost_factor(payload: dict) -> float:
     """Return 1/cost so that lower cost → higher score. Neutral (1.0) when absent."""
     # Stored rows may predate input validation: never let a huge or
@@ -2879,8 +2861,9 @@ def _compute_weights_heuristic(user_data: dict,
             effective_cong = float(cong)
             hist = (history_data or {}).get(iface, [])
             if len(hist) >= 2:
-                fc = _predict_congestion(hist, horizon_s=300)
-                pred = fc.get("predicted_score")
+                pred = _forecast_metric(hist, ("congestion", "score"), _CONGESTION_LEVELS,
+                                        hi_clamp=100.0, horizon_s=300,
+                                        halflife_s=120.0)["predicted"]
                 if pred is not None:
                     effective_cong = max(effective_cong, pred)
             cong_q = max(0.0, 100.0 - effective_cong) / 100.0
@@ -3714,10 +3697,11 @@ def _backend_meta() -> dict:
     if isinstance(backend, JSONBackend):
         size: Optional[int] = None
         try:
-            size = os.path.getsize(METRICS_FILE) if os.path.isfile(METRICS_FILE) else 0
+            size = sum(entry.stat().st_size for entry in os.scandir(METRICS_DIR)
+                       if entry.name.endswith('.json')) if os.path.isdir(METRICS_DIR) else 0
         except OSError:
             pass  # size stays unknown
-        return {"backend": "json", "file_bytes": size, "file_path": METRICS_FILE}
+        return {"backend": "json", "file_bytes": size, "file_path": METRICS_DIR}
 
     # InfluxDB backend — read config to get URL + token, then fetch /metrics
     influx_cfg: dict = {}
@@ -3997,7 +3981,7 @@ def create_router(get_current_user, get_current_active_user, User) -> APIRouter:
     async def get_metrics_history(
         interface: Optional[str] = Query(None, description="WAN interface name; omit to get all interfaces"),
         since: str = Query("1h", description="How far back to look: 15m 30m 1h 6h 12h 24h 2d 7d 30d or seconds"),
-        limit: int = Query(1000, ge=1, le=10000, description="Maximum number of data points"),
+        limit: int = Query(1000, ge=1, le=HISTORY_MAX_ROWS, description="Maximum number of data points"),
         username: Optional[str] = Query(None),
         current_user: User = Depends(get_current_active_user),
     ):
@@ -4050,7 +4034,9 @@ def create_router(get_current_user, get_current_active_user, User) -> APIRouter:
             def _fetch_predicted():
                 predicted = {}
                 hist_by_iface = {}
-                histories = _read_histories(target, user_data, max(horizon * 10, 3600), 50)
+                # 50 points only: a day back at most, horizon=86400 had
+                # InfluxDB rank 10 days of rows at each poll
+                histories = _read_histories(target, user_data, min(max(horizon * 10, 3600), 86400), 50)
                 with _forecast_request():
                     for iface in user_data:
                         hist = histories.get(iface, [])
@@ -4132,7 +4118,10 @@ def create_router(get_current_user, get_current_active_user, User) -> APIRouter:
 
         def _build_forecasts():
             result: dict = {}
-            histories = _read_histories(target, user_data, since_seconds, limit)
+            # limit is per interface: 32 of them x 1000, 3 times what
+            # /metrics/history may read
+            histories = _read_histories(target, user_data, since_seconds,
+                                        max(1, min(limit, HISTORY_MAX_ROWS // len(user_data))))
             with _forecast_request():
                 for index, iface in enumerate(user_data):
                     hist = histories.get(iface)

@@ -127,8 +127,18 @@ def _database_harness():
 
 FAKE_INFLUXDB3 = r'''#!/bin/sh
 # Stand-in for the influxdb3 CLI, mimicking influxdb3-core 3.10/3.11.
-# Only "create token" is implemented.
+# Only "create token" and "show databases" are implemented.
 echo "influxdb3 $*" >> "$FAKE_LOG"
+if [ "$1 $2" = "show databases" ]; then
+    # Accepted with the operator token the catalog holds only
+    marker="${INFLUX_DATA_DIR}/${INFLUX_NODE_ID}/catalog/_admin"
+    if [ -e "$marker" ] && [ "${INFLUXDB3_AUTH_TOKEN:-}" = "$(cat "$marker")" ]; then
+        echo "omr_metrics"
+        exit 0
+    fi
+    echo 'Show command failed: server responded with error [401 Unauthorized]' >&2
+    exit 1
+fi
 [ "$1 $2" = "create token" ] || { echo "fake influxdb3: unsupported command: $*" >&2; exit 99; }
 shift 2
 # clap treats --admin as a sub-command of "create token": any flag placed
@@ -366,15 +376,30 @@ class TestFreshCatalog:
         assert sandbox.sequence() == ["influxdb3"]   # no restart, no wipe
 
     def test_saved_creds_are_reused_without_touching_the_catalog(self, sandbox):
+        sandbox.marker.parent.mkdir(parents=True)
+        sandbox.marker.write_text("apiv3_saved")
         sandbox.creds.parent.mkdir(parents=True)
         sandbox.creds.write_text("INFLUX_ADMIN_TOKEN=apiv3_saved\n")
 
         r = sandbox.run()
         assert r.returncode == 0, r.stdout + r.stderr
         assert "Using existing admin token" in r.stdout
-        assert sandbox.calls() == []
+        # Checked only, through the environment, not argv
+        assert sandbox.calls() == [f"influxdb3 show databases --host {HOST}"]
         assert sandbox.creds_token() == "apiv3_saved"
-        assert not sandbox.marker.exists()
+        assert sandbox.marker.read_text() == "apiv3_saved"
+
+    def test_saved_token_refused_bootstraps_a_new_one(self, sandbox):
+        # InfluxDB's data wiped, its creds file kept: the stale token died
+        # at the database step, RESET_DATA no help
+        sandbox.creds.parent.mkdir(parents=True)
+        sandbox.creds.write_text("INFLUX_ADMIN_TOKEN=apiv3_stale\n")
+
+        r = sandbox.run()
+        assert r.returncode == 0, r.stdout + r.stderr
+        assert "refuses the admin token" in r.stdout
+        assert len(sandbox.token_calls()) == 1
+        assert sandbox.creds_token() == "apiv3_fake1"
 
     def test_creds_file_without_token_triggers_bootstrap(self, sandbox):
         sandbox.creds.parent.mkdir(parents=True)

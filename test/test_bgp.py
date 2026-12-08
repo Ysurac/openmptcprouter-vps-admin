@@ -35,6 +35,7 @@ def bgp(tmp_path, monkeypatch):
     monkeypatch.setattr(omr_bgp, "OMR_CONFIG_FILE", str(tmp_path / "omr-admin-config.json"))
     monkeypatch.setattr(omr_bgp, "OMR_6IN4_DIR", str(tmp_path / "omr-6in4"))
     monkeypatch.setattr(omr_bgp, "_applied", None)
+    monkeypatch.setattr(omr_bgp, "_failed", None)
     monkeypatch.setattr(omr_bgp, "_leader_fd", None)
     monkeypatch.setattr(omr_bgp, "_vps_addresses", lambda: set())
     (tmp_path / "server.json").write_text(json.dumps({"users": [
@@ -194,7 +195,24 @@ def test_nat_applied_when_bird_refuses(bgp, monkeypatch):
     with patch("omr_bgp.subprocess.run", run), patch("omr_bgp.shutil.which", return_value="/usr/sbin/birdc"):
         omr_bgp.sync_once()
     assert [c.args[0][0] for c in run.call_args_list] == ["birdc", "nft"]
-    assert omr_bgp._applied is None   # retried next round
+    assert omr_bgp._applied is None   # retried later
+
+
+def test_refused_config_retried_every_few_minutes_only(bgp, monkeypatch):
+    # BIRD down: every 10 s round rewrote, reloaded and logged
+    (bgp / "omr-bgp.json").write_text(json.dumps(dict(_BGP, routers={"r1": {"ipv4": "203.0.113.1"}})))
+    monkeypatch.setattr(omr_bgp, "_mqvpn_status", lambda: {"clients": [{"user": "r1"}]})
+    apply = MagicMock(return_value=False)
+    monkeypatch.setattr(omr_bgp, "_apply", apply)
+    for _ in range(omr_bgp.APPLY_RETRY_ROUNDS + 1):
+        omr_bgp.sync_once()
+    assert apply.call_count == 1
+    omr_bgp.sync_once()
+    assert apply.call_count == 2
+    # a changed config is tried at once
+    monkeypatch.setattr(omr_bgp, "_mqvpn_status", lambda: {"clients": []})
+    omr_bgp.sync_once()
+    assert apply.call_count == 3
 
 
 def test_corrupt_config_read_as_empty(bgp, admin_client):

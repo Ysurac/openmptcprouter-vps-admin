@@ -198,6 +198,21 @@ class TestToken:
         assert r.status_code in (400, 422)
         assert not any(_AUTH_FAILURE_MARKER in rec.getMessage() for rec in caplog.records)
 
+    def test_unreadable_config_does_not_log_fail2ban_marker(self, unauth_client, caplog):
+        # A typo in a hand edit: every router logging in with its right
+        # password was banned
+        with (
+            patch("omr_admin.read_omr_config", return_value={}),
+            caplog.at_level(logging.WARNING, logger="uvicorn.error"),
+        ):
+            r = unauth_client.post("/token", data={"username": "openmptcprouter", "password": "x"})
+            import base64
+            creds = base64.b64encode(b"openmptcprouter:x").decode()
+            unauth_client.get("/login_basic", headers={"Authorization": f"Basic {creds}"},
+                              follow_redirects=False)
+        assert r.status_code == 503
+        assert not any(_AUTH_FAILURE_MARKER in rec.getMessage() for rec in caplog.records)
+
 
 class TestLoginBasic:
     def test_no_auth_header_returns_401(self, unauth_client):
@@ -3609,6 +3624,24 @@ class TestWireGuard:
             assert r.json() == {"result": "error", "reason": reason, "route": "wireguard"}, peer
             assert not modif.called and not write_conf.called, peer
 
+    def test_another_routers_address_in_a_new_peer_is_dropped(self, user_client):
+        # bob posted /vpnips with it before this router registered its peer:
+        # wg routes it here, bob's DNATs came here, this router's /vpnips refused
+        config = self._config()
+        config["users"][0]["bob"]["vpnremoteip"] = "10.255.247.2"
+        config["users"][0]["readonly"]["vpnremoteip"] = "10.255.247.9"
+        with patch("omr_admin._drop_stale_remoteip") as drop, \
+             patch("omr_admin._nft_sync_ports") as sync, \
+             patch("omr_admin._flush_conntrack_reply_src") as flush:
+            r, _modif, _write = self._post(user_client, config, [{"ip": "10.255.247.2", "key": self._KEY}])
+        assert r.json()["result"] == "done"
+        assert drop.call_args.args[1] == ["bob"] and sync.called
+        flush.assert_called_once_with("10.255.247.2")
+        # none in its peers' nets: nothing dropped
+        with patch("omr_admin._drop_stale_remoteip") as drop, patch("omr_admin._nft_sync_ports"):
+            self._post(user_client, config, [{"ip": "10.255.247.5", "key": self._KEY}])
+        assert not drop.called
+
     def test_peer_outside_the_vpn_is_skipped(self, user_client):
         # wg-quick routes each AllowedIPs over wg0: only one router address
         # of 10.255.247.0/24 is a peer; the router also sends the addresses
@@ -3654,7 +3687,7 @@ class TestWireGuard:
             patch("omr_admin._atomic_write", side_effect=_fake_atomic_write) as write,
             patch("subprocess.run", return_value=MagicMock(returncode=0)) as run,
         ):
-            assert omr_admin._write_wireguard_conf(config)
+            assert omr_admin._write_wireguard_conf(config, ["wireguard"])
         out = tmp.getvalue()
         assert out.startswith("[Interface]\nListenPort = 65311\nPrivateKey = " + self._KEY + "\n"
                               # lost to a release that only kept the two lines above
@@ -3668,6 +3701,43 @@ class TestWireGuard:
         assert write.call_args.args[2] == 0o600   # it holds the server's private key
         assert run.call_count == 1
         assert run.call_args.args[0][:3] == ["wg", "syncconf", "wg0"]
+
+    def test_preshared_key_stored_and_bad_one_refused(self, user_client):
+        config = self._config()
+        r, modif, _write = self._post(user_client, config, [{"ip": "10.255.247.2", "key": self._KEY, "psk": self._KEY2}])
+        assert r.json()["result"] == "done"
+        modif.assert_called_once_with("openmptcprouter", {"wireguard_peers": [
+            {"ip": "10.255.247.2", "key": self._KEY, "psk": self._KEY2}]})
+        for psk in (self._KEY2 + "\n[Interface]\nPostUp = id", self._KEY2[:-2] + "J="):
+            r, modif, write_conf = self._post(user_client, self._config(),
+                                              [{"ip": "10.255.247.2", "key": self._KEY, "psk": psk}])
+            assert r.json() == {"result": "error", "reason": "Invalid preshared key", "route": "wireguard"}, psk
+            modif.assert_not_called()
+            write_conf.assert_not_called()
+
+    def test_preshared_key_rendered(self):
+        config = self._config(openmptcprouter=[{"ip": "10.255.247.2", "key": self._KEY, "psk": self._KEY3}],
+                              bob=[{"ip": "10.255.247.3", "key": self._KEY2},
+                                   {"ip": "10.255.247.4", "key": self._KEY3, "psk": "x\nPostUp = id"}])
+        tmp = io.StringIO()
+        tmp.close = lambda: None
+
+        def _open(path, mode="r", *args, **kwargs):
+            if "w" not in mode:
+                return io.StringIO("[Interface]\nListenPort = 65311\nPrivateKey = " + self._KEY + "\n")
+            return tmp
+
+        with (
+            patch("os.path.isfile", return_value=True),
+            patch("builtins.open", side_effect=_open),
+            patch("omr_admin._atomic_write", side_effect=_fake_atomic_write),
+            patch("subprocess.run", return_value=MagicMock(returncode=0)),
+        ):
+            assert omr_admin._write_wireguard_conf(config, ["wireguard"])
+        out = tmp.getvalue()
+        assert "PublicKey  = " + self._KEY + "\nPresharedKey = " + self._KEY3 + "\nAllowedIPs = 10.255.247.2\n" in out
+        # a peer without one keeps none, a stored bad one is never written
+        assert out.count("PresharedKey") == 1 and "PostUp" not in out
 
     def test_requires_auth(self, unauth_client):
         r = unauth_client.post("/wireguard", json=self._PAYLOAD)
@@ -3686,6 +3756,63 @@ class TestWireGuard:
 # ===========================================================================
 # Network configuration
 # ===========================================================================
+
+
+class TestAmneziaWG:
+    _KEY = "xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg="
+
+    def test_peers_of_its_own_vpn_stored_apart(self, user_client):
+        # wg-awg0 is 10.255.245.0/24: a WireGuard address is another tunnel
+        config = json.loads(json.dumps(MOCK_CONFIG))
+        with (
+            patch("os.path.isfile", return_value=True),
+            patch("omr_admin.read_omr_config", return_value=config),
+            patch("omr_admin.modif_config_user") as modif,
+            patch("omr_admin._write_wireguard_conf", return_value=True) as write_conf,
+        ):
+            r = user_client.post("/amneziawg", json={"peers": [{"ip": "10.255.245.2", "key": self._KEY},
+                                                              {"ip": "10.255.247.2", "key": self._KEY}]})
+        assert r.json() == {"result": "done", "reason": "changes applied", "route": "amneziawg"}
+        modif.assert_called_once_with("openmptcprouter", {"amneziawg_peers": [{"ip": "10.255.245.2", "key": self._KEY}]})
+        assert write_conf.call_args.args[1] == ["amneziawg"]
+
+    def test_config_has_the_obfuscation_settings(self):
+        files = {"/etc/amnezia/amneziawg/vpn-server-public.key": self._KEY + "\n",
+                 "/etc/amnezia/amneziawg/wg-awg0.conf": "[Interface]\nPrivateKey = x\nListenPort = 65313\n"
+                 "Jc = 5\nH1 = 1234\n\n[Peer]\nJc = 9\n"}
+        with patch("builtins.open", side_effect=lambda path, *a, **k: io.StringIO(files[path])):
+            config = omr_admin._amneziawg_config()
+        assert config == {"key": self._KEY, "host_ip": "10.255.245.1", "port": "65313", "psk": True,
+                          "jc": "5", "h1": "1234"}
+
+    def test_conf_written_and_applied_with_its_obfuscation_settings(self):
+        # Without H1/S1 in what awg syncconf reads, every router's handshake
+        # is refused; with wg or wg0, WireGuard got AmneziaWG's peers
+        conf = "/etc/amnezia/amneziawg/wg-awg0.conf"
+        config = json.loads(json.dumps(MOCK_CONFIG))
+        config["users"][0]["openmptcprouter"]["amneziawg_peers"] = [{"ip": "10.255.245.2", "key": self._KEY}]
+        config["users"][0]["openmptcprouter"]["wireguard_peers"] = [{"ip": "10.255.247.2", "key": self._KEY}]
+        written, applied = {}, {}
+
+        def _syncconf(text, tool, dev):
+            applied.update(text=text, tool=tool, dev=dev)
+            return True
+
+        with (
+            patch("builtins.open", side_effect=lambda path, *a, **k: io.StringIO(
+                "[Interface]\nPrivateKey = x\nListenPort = 65313\nJc = 5\nS1 = 40\nH1 = 1234\n")),
+            patch("omr_admin._atomic_write_text", side_effect=lambda p, t, new_mode=0o644: written.update({p: t})),
+            patch("omr_admin._wg_syncconf", side_effect=_syncconf),
+            patch("omr_admin._wireguard_port_to_main_router") as port,
+        ):
+            assert omr_admin._write_wg_variant_conf(config, "amneziawg") is True
+        assert list(written) == [conf]
+        assert "Address = 10.255.245.1/24" in written[conf]
+        assert "AllowedIPs = 10.255.245.2" in written[conf] and "10.255.247.2" not in written[conf]
+        assert (applied["tool"], applied["dev"]) == ("awg", "wg-awg0")
+        for line in ("Jc = 5", "S1 = 40", "H1 = 1234", "ListenPort = 65313"):
+            assert line in applied["text"]
+        port.assert_called_once_with("65313", "amneziawg")
 
 
 class TestBypass:
@@ -5137,6 +5264,21 @@ class TestRemoveUserSideEffects:
 
         assert r.json()["result"] == "done"
         assert se_calls == ["readonly"]
+
+    def test_a_service_still_holding_the_user_is_told(self, admin_client):
+        # shadowsocks-go timed out: answered done, the removed router kept
+        # its uPSK and no second /remove_user could find the user
+        with (
+            patch("os.path.isfile", _isfile_for("/etc/shadowsocks-go/server.json",
+                                                "/etc/mqvpn/server.json")),
+            patch("omr_admin.remove_ss_go_user", return_value=False),
+            patch("omr_admin.remove_mqvpn", return_value=True),
+            patch("omr_admin._mutate_omr_config") as mutate,
+        ):
+            r = admin_client.post("/remove_user", json={"username": "readonly"})
+        assert r.json() == {"result": "partial", "reason": "user removed, still in shadowsocks-go",
+                            "route": "remove_user"}
+        assert mutate.called   # removed from the config all the same
 
     def test_user_is_deleted_from_config(self, admin_client):
         written = {}

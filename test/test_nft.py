@@ -1414,14 +1414,23 @@ class TestAddGreTunnels:
         assert "gre_tunnels" in config["users"][0]["alice"]
         assert "gre_tunnels" not in config["users"][0]["openmptcprouter"]
 
-    def test_startup_call_after_what_it_uses(self):
-        # At import time: above a function it reaches, it failed with a NameError
+    def test_startup_once_per_worker_in_order(self):
+        # It ran at import: 5 times with 2 workers (the main process, then
+        # each spawned worker as __mp_main__ and as omradmin)
         import inspect
-        src = inspect.getsource(omr_admin)
-        call = src.index("\n            add_gre_tunnels()\n")
-        for name in ("def _proxy_drop_user(", "def xray_del_user(", "def xray_add_user(",
-                     "def _nft_sync_gre_snat(", "def _proxy_gre_user_sync("):
-            assert src.index(name) < call, name
+        from unittest.mock import MagicMock
+        lifespan = inspect.getsource(omr_admin._lifespan)
+        assert "(_startup_sync," in lifespan
+        calls = MagicMock()
+        with patch.object(omr_admin, "_check_6in4_confs", calls.check_6in4), \
+             patch.object(omr_admin, "_suspend_disabled_users", calls.suspend), \
+             patch.object(omr_admin, "add_gre_tunnels", calls.gre), \
+             patch.object(omr_admin, "_nft_resync_all", calls.nft), \
+             patch.dict(omr_admin.omr_config_data, {"gre_tunnels": True}), \
+             patch("os.remove"):
+            omr_admin._startup_sync()
+        # suspended users before the GRE tunnels, which leave theirs alone
+        assert [c[0] for c in calls.mock_calls] == ["check_6in4", "suspend", "gre", "nft"]
 
     def test_v2ray_user_of_each_tunnel(self):
         config = self._config()

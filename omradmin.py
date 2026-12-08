@@ -2232,10 +2232,24 @@ def add_mqvpn(username, fixed_ip=None):
     with _omr_config_lock():
         _add_mqvpn_locked(username, fixed_ip)
 
+MQVPN_SERVER_FILE = '/etc/mqvpn/server.json'
+
+def _mqvpn_server_cfg():
+    """MQVPN's server.json, parsed. Raises as open() and json.load() do:
+    the callers that write it back must not take a broken file for none."""
+    with open(MQVPN_SERVER_FILE) as f:
+        return json.load(f)
+
+def _mqvpn_listen_port():
+    """The UDP port MQVPN is configured to listen on, None if unknown."""
+    try:
+        return int(str(_mqvpn_server_cfg().get('listen', '0.0.0.0:443')).rsplit(':', 1)[-1])
+    except (OSError, ValueError, AttributeError):
+        return None
+
 def _add_mqvpn_locked(username, fixed_ip):
     try:
-        with open('/etc/mqvpn/server.json') as f:
-            mqvpn_config = json.load(f)
+        mqvpn_config = _mqvpn_server_cfg()
         users = mqvpn_config.get('users', [])
         if not any(u.get('name') == username for u in users):
             mqvpn_user_key = secrets.token_urlsafe(32)
@@ -2263,7 +2277,7 @@ def _add_mqvpn_locked(username, fixed_ip):
                 entry['fixed_ip'] = fixed_ip
             users.append(entry)
             mqvpn_config['users'] = users
-            _atomic_write_json('/etc/mqvpn/server.json', mqvpn_config, indent=2)
+            _atomic_write_json(MQVPN_SERVER_FILE, mqvpn_config, indent=2)
     except Exception as e:
         # Raised: /add_user answered done with no MQVPN key for the router
         LOG.warning("MQVPN user %s not added (%s)", log_safe(username), e)
@@ -2315,12 +2329,11 @@ def mqvpn_auto_fixed_ips():
     refused as using another user's address; tried again at the next start.
     Picked under the config lock, set live once it is released: held, a
     wedged mqvpn stopped every request for 5 s per user."""
-    if not os.path.isfile('/etc/mqvpn/server.json') or not _mqvpn_auto_fixed_ip_enabled():
+    if not os.path.isfile(MQVPN_SERVER_FILE) or not _mqvpn_auto_fixed_ip_enabled():
         return
     picks = []
     with _omr_config_lock():
-        with open('/etc/mqvpn/server.json') as f:
-            mqvpn_config = json.load(f)
+        mqvpn_config = _mqvpn_server_cfg()
         users = (read_omr_config().get('users') or [{}])[0]
         for entry in mqvpn_config.get('users', []):
             if not isinstance(entry, dict) or not isinstance(entry.get('name'), str) or entry.get('fixed_ip'):
@@ -2348,8 +2361,7 @@ def mqvpn_auto_fixed_ips():
         return
     with _omr_config_lock():
         # Read again: changed meanwhile by another route
-        with open('/etc/mqvpn/server.json') as f:
-            mqvpn_config = json.load(f)
+        mqvpn_config = _mqvpn_server_cfg()
         taken = {u.get('fixed_ip') for u in mqvpn_config.get('users', []) if isinstance(u, dict)}
         changed = False
         for entry in mqvpn_config.get('users', []):
@@ -2359,7 +2371,7 @@ def mqvpn_auto_fixed_ips():
                 taken.add(addr)
                 changed = True
         if changed:
-            _atomic_write_json('/etc/mqvpn/server.json', mqvpn_config, indent=2)
+            _atomic_write_json(MQVPN_SERVER_FILE, mqvpn_config, indent=2)
 
 def _mqvpn_drop_user_auth_key(mqvpn_config, keys=None):
     """Remove the server-wide auth_key of *mqvpn_config* when it is one of
@@ -2398,14 +2410,13 @@ def mqvpn_reorder_enabled_bool():
     boolean (see _mqvpn_reorder_enabled_bool), and mqvpn started again when
     it is enabled and stopped: it stopped on it at its upgrade to 0.19.0.
     One still running (before 0.19.0) keeps its sessions."""
-    if not os.path.isfile('/etc/mqvpn/server.json'):
+    if not os.path.isfile(MQVPN_SERVER_FILE):
         return
     with _omr_config_lock():
-        with open('/etc/mqvpn/server.json') as f:
-            mqvpn_config = json.load(f)
+        mqvpn_config = _mqvpn_server_cfg()
         if not isinstance(mqvpn_config, dict) or not _mqvpn_reorder_enabled_bool(mqvpn_config):
             return
-        _atomic_write_json('/etc/mqvpn/server.json', mqvpn_config, indent=2)
+        _atomic_write_json(MQVPN_SERVER_FILE, mqvpn_config, indent=2)
     LOG.info("MQVPN reorder enabled written as a boolean in /etc/mqvpn/server.json")
     if (subprocess.run(["systemctl", "-q", "is-enabled", "mqvpn"], check=False).returncode == 0
             and subprocess.run(["systemctl", "-q", "is-active", "mqvpn"], check=False).returncode != 0):
@@ -2420,8 +2431,7 @@ def remove_mqvpn(username):
                     log_safe(username), log_safe(api_result.get('error', api_result)))
     try:
         with _omr_config_lock():
-            with open('/etc/mqvpn/server.json') as f:
-                mqvpn_config = json.load(f)
+            mqvpn_config = _mqvpn_server_cfg()
             removed = [u.get('key') for u in mqvpn_config.get('users', []) if u.get('name') == username]
             mqvpn_config['users'] = [u for u in mqvpn_config.get('users', []) if u.get('name') != username]
             # its key as the server-wide one would still let it in
@@ -2429,7 +2439,7 @@ def remove_mqvpn(username):
             # its per-path policy too: a re-added name got it back
             if 'path_policy' in mqvpn_config:
                 mqvpn_config['path_policy'] = [e for e in mqvpn_config['path_policy'] if e.get('user') != username]
-            _atomic_write_json('/etc/mqvpn/server.json', mqvpn_config, indent=2)
+            _atomic_write_json(MQVPN_SERVER_FILE, mqvpn_config, indent=2)
     except Exception as e:
         LOG.debug("MQVPN remove user json error (" + str(e) + ")")
         return False
@@ -2678,12 +2688,8 @@ def _proxy_port_elsewhere(service, proto, first, last):
             if proto in _proxy_inbound_networks(inbound) and \
                any(a <= last and first <= b for a, b in _proxy_inbound_ports(inbound)):
                 return '{} {}'.format(other, inbound.get('tag', ''))
-    if proto == 'udp' and os.path.isfile('/etc/mqvpn/server.json'):
-        try:
-            with open('/etc/mqvpn/server.json') as f:
-                mqvpn_port = int(str(json.load(f).get('listen', '0.0.0.0:443')).rsplit(':', 1)[-1])
-        except (OSError, ValueError, AttributeError):
-            mqvpn_port = None
+    if proto == 'udp' and os.path.isfile(MQVPN_SERVER_FILE):
+        mqvpn_port = _mqvpn_listen_port()
         if mqvpn_port is not None and first <= mqvpn_port <= last:
             return 'mqvpn'
     return None
@@ -3359,9 +3365,10 @@ def _render_vxlan_input(config_data, reserved=()):
 
 def _wireguard_listen_ports():
     """[(port, port)] of the ListenPort of every WireGuard config: a kernel
-    socket, with no process to see it by."""
+    socket, with no process to see it by. AmneziaWG's too: with wg-awg0
+    down, a /vxlan took its port and AmneziaWG could not come up again."""
     spans = []
-    for conf in glob.glob('/etc/wireguard/*.conf'):
+    for conf in glob.glob('/etc/wireguard/*.conf') + glob.glob('/etc/amnezia/amneziawg/*.conf'):
         try:
             with open(conf) as f:
                 for line in f:
@@ -4186,7 +4193,7 @@ async def _lifespan(app):
     # Each on its own: one that raised (bpffs not mountable, a proxy config
     # it can't parse) stopped the worker's start, and systemd restarted it
     # into the same failure. The API is how what broke it gets fixed.
-    for step in (load_mptcp_bpf_schedulers, normalize_persisted_mptcp_path_manager, sync_ss_go_users,
+    for step in (_startup_sync, load_mptcp_bpf_schedulers, normalize_persisted_mptcp_path_manager, sync_ss_go_users,
                  resume_proxy_restarts, proxy_isolate_reverse_tunnels, _tighten_tunnel_keys,
                  _tighten_router_backups, mqvpn_reorder_enabled_bool, mqvpn_auto_fixed_ips):
         try:
@@ -4332,10 +4339,9 @@ def _sync_ss_go_users_locked():
             LOG.debug("sync_ss_go_users: failed to read xray config: " + str(e))
 
     mqvpn_users = set()
-    if os.path.isfile('/etc/mqvpn/server.json'):
+    if os.path.isfile(MQVPN_SERVER_FILE):
         try:
-            with open('/etc/mqvpn/server.json') as f:
-                mqvpn_data = json.load(f)
+            mqvpn_data = _mqvpn_server_cfg()
             for u in mqvpn_data.get('users', []):
                 if 'name' in u:
                     mqvpn_users.add(u['name'])
@@ -4345,16 +4351,18 @@ def _sync_ss_go_users_locked():
     users = (read_omr_config().get('users') or [{}])[0]
     for username, upsk in upsks.items():
         # A name no user has any more (its remove_ss_go_user failed): put back
-        # in xray with its old uPSK, its removed router logged in again
+        # in xray with its old uPSK, its removed router logged in again.
+        # Kept in shadowsocks-go, it did all the same: removed again here.
         if username not in users:
-            LOG.warning("sync_ss_go_users: %s is no user, not added", log_safe(username))
+            LOG.warning("sync_ss_go_users: %s is no user, removed from shadowsocks-go", log_safe(username))
+            remove_ss_go_user(username)
             continue
         if _user_access_cut(users.get(username)):
             continue   # its access is suspended (/modify_user)
         if os.path.isfile('/etc/xray/xray-server.json') and username not in xray_users:
             LOG.info("sync_ss_go_users: adding %s to xray", username)
             xray_add_user(username, '', upsk)
-        if os.path.isfile('/etc/mqvpn/server.json') and username not in mqvpn_users:
+        if os.path.isfile(MQVPN_SERVER_FILE) and username not in mqvpn_users:
             LOG.info("sync_ss_go_users: adding %s to mqvpn", username)
             add_mqvpn(username)
 
@@ -4464,6 +4472,11 @@ async def homepage():
 @app.post('/token', response_model=Token)
 def login_for_access_token(request: Request, form_data: OAuth2PasswordRequestForm = Depends()):
     fake_users_db = (read_omr_config().get('users') or [{}])[0]
+    if not fake_users_db:
+        # The config can't be read (a typo in a hand edit): every router
+        # logging in with its right password was a failure for fail2ban,
+        # each banned for longer than the fix took
+        raise HTTPException(status_code=503, detail="Configuration not readable")
 
     user = authenticate_user(fake_users_db, form_data.username, form_data.password)
     if not user:
@@ -4503,7 +4516,8 @@ def login_basic(request: Request, auth: BasicAuth = Depends(basic_auth)):
 
         user = authenticate_user(fake_users_db, username, password)
         if not user:
-            if username and password:
+            # as /token: an unreadable config is no failure of the caller's
+            if username and password and fake_users_db:
                 log_auth_failure(request)
             raise HTTPException(status_code=400, detail="Incorrect email or password")
         if user.disabled:
@@ -5099,12 +5113,11 @@ def config(userid: Optional[int] = Query(None), username: Optional[str] = Query(
     mlvpn_client_ip = '10.255.253.2'
 
     LOG.debug('Get config... mqvpn')
-    if os.path.isfile('/etc/mqvpn/server.json'):
-        with open('/etc/mqvpn/server.json') as _f:
-            try:
-                mqvpn_cfg = json.load(_f)
-            except json.JSONDecodeError:
-                mqvpn_cfg = {}
+    if os.path.isfile(MQVPN_SERVER_FILE):
+        try:
+            mqvpn_cfg = _mqvpn_server_cfg()
+        except ValueError:
+            mqvpn_cfg = {}
         mqvpn_users = mqvpn_cfg.get('users', [])
         mqvpn_user_entry = next((u for u in mqvpn_users if u.get('name') == username), None)
         mqvpn_key = mqvpn_user_entry.get('key', '') if mqvpn_user_entry else ''
@@ -5168,6 +5181,9 @@ def config(userid: Optional[int] = Query(None), username: Optional[str] = Query(
         wireguard_key = ''
     wireguard_host_ip = '10.255.247.1'
     wireguard_port = '65311'
+
+    LOG.debug('Get config... amneziawg')
+    amneziawg = _amneziawg_config()
 
     LOG.debug('Get config... wireguard for external clients')
     # The single external client peer (client-wg0), which reaches the
@@ -5413,7 +5429,7 @@ def config(userid: Optional[int] = Query(None), username: Optional[str] = Query(
 
     shorewall_redirect = "enable" if omr_config_data.get('bulk_redirect_v4') else "disable"
     LOG.debug('Get config: done')
-    return {'vps': {'kernel': vps_kernel, 'machine': vps_machine, 'omr_version': vps_omr_version, 'loadavg': vps_loadavg, 'uptime': vps_uptime, 'aes': vps_aes}, 'lan': {'ips': lanips}, 'shadowsocks': {'traffic': ss_traffic, 'key': shadowsocks_key, 'port': shadowsocks_port, 'method': shadowsocks_method, 'fast_open': shadowsocks_fast_open, 'reuse_port': shadowsocks_reuse_port, 'no_delay': shadowsocks_no_delay, 'mptcp': shadowsocks_mptcp, 'ebpf': shadowsocks_ebpf, 'obfs': shadowsocks_obfs, 'obfs_plugin': shadowsocks_obfs_plugin, 'obfs_type': shadowsocks_obfs_type}, 'glorytun': {'key': glorytun_key, 'udp': {'host_ip': glorytun_udp_host_ip, 'client_ip': glorytun_udp_client_ip}, 'tcp': {'host_ip': glorytun_tcp_host_ip, 'client_ip': glorytun_tcp_client_ip}, 'port': glorytun_port, 'chacha': glorytun_chacha}, 'dsvpn': {'key': dsvpn_key, 'host_ip': dsvpn_host_ip, 'client_ip': dsvpn_client_ip, 'port': dsvpn_port}, 'openvpn': {'key': openvpn_key, 'client_key': openvpn_client_key, 'client_crt': openvpn_client_crt, 'client_ca': openvpn_client_ca, 'host_ip': openvpn_host_ip, 'client_ip': openvpn_client_ip, 'port': openvpn_port, 'cipher': openvpn_cipher},'wireguard': {'key': wireguard_key, 'host_ip': wireguard_host_ip, 'port': wireguard_port, 'client_key': wireguard_client_key, 'client_ip': wireguard_client_ip, 'client_port': wireguard_client_port}, 'mlvpn': {'key': mlvpn_key, 'host_ip': mlvpn_host_ip, 'client_ip': mlvpn_client_ip,'timeout': mlvpn_timeout,'reorder_buffer_size': mlvpn_reorder_buffer_size,'loss_tolerence': mlvpn_loss_tolerence,'cleartext_data': mlvpn_cleartext_data}, 'mqvpn': {'key': mqvpn_key, 'host_ip': mqvpn_host_ip, 'client_ip': mqvpn_client_ip, 'fixed_ip': mqvpn_fixed_ip, 'port': mqvpn_port, 'scheduler': mqvpn_scheduler, 'fec_enable': mqvpn_fec_enable, 'fec_scheme': mqvpn_fec_scheme, 'reinjection_control': mqvpn_reinjection_control, 'reinjection_mode': mqvpn_reinjection_mode, 'cc': mqvpn_cc, 'path_mtu': mqvpn_path_mtu, 'pmtud': mqvpn_pmtud, 'tun_offload': mqvpn_tun_offload, 'tun_gro': mqvpn_tun_gro, 'reorder': mqvpn_reorder, 'reorder_rules': mqvpn_reorder_rules, 'pinned_pubkey': mqvpn_pinned_pubkey}, 'shorewall': {'redirect_ports': shorewall_redirect}, 'mptcp': {'enabled': mptcp_enabled, 'checksum': mptcp_checksum, 'path_manager': mptcp_path_manager, 'scheduler': mptcp_scheduler, 'syn_retries': mptcp_syn_retries, 'version': mptcp_version, 'close_timeout': mptcp_close_timeout, 'pm_type': mptcp_pm_type, 'stale_loss_cnt': mptcp_stale_loss_cnt, 'syn_retrans_before_tcp_fallback': mptcp_syn_retrans_before_tcp_fallback, 'bbr_loss_thresh': read_proc(_BBR_LOSS_THRESH)}, 'network': {'congestion_control': congestion_control, 'ipv6_network': ipv6_network, 'ipv6': ipv6_addr, 'ipv4': ipv4_addr, 'domain': vps_domain, 'internet': internet}, 'vpn': {'available': available_vpn, 'current': vpn, 'remoteip': vpn_remote_ip, 'localip': vpn_local_ip, 'rx': vpn_traffic_rx, 'tx': vpn_traffic_tx}, 'iperf': {'user': 'openmptcprouter', 'password': 'openmptcprouter', 'key': iperf3_key}, 'pihole': {'state': pihole}, 'user': {'name': username, 'permission': user_permissions}, 'ip6in4': {'localip': localip6, 'remoteip': remoteip6, 'ula': ula}, 'vxlan': get_vxlan_config(username, userid, omr_config_data), 'client2client': {'enabled': client2client, 'lanips': alllanips}, 'gre_tunnel': {'enabled': gre_tunnel, 'config': gre_tunnel_conf}, 'v2ray': {'enabled': v2ray, 'config': v2ray_conf, 'tx': v2ray_tx, 'rx': v2ray_rx},'xray': {'enabled': xray, 'config': xray_conf, 'tx': xray_tx, 'rx': xray_rx},'shadowsocks_go': {'enabled': shadowsocks_go, 'config': shadowsocks_go_conf,'tx': ss_go_tx, 'rx': ss_go_rx}, 'proxy': {'available': available_proxy, 'current': proxy}, 'softethervpn': {'enabled': softether, 'port': softether_port, 'password': softether_password, 'cipher': softether_cipher, 'host_ip': softether_host_ip, 'client_ip': softether_client_ip},'localvpn': localvpn}
+    return {'vps': {'kernel': vps_kernel, 'machine': vps_machine, 'omr_version': vps_omr_version, 'loadavg': vps_loadavg, 'uptime': vps_uptime, 'aes': vps_aes}, 'lan': {'ips': lanips}, 'shadowsocks': {'traffic': ss_traffic, 'key': shadowsocks_key, 'port': shadowsocks_port, 'method': shadowsocks_method, 'fast_open': shadowsocks_fast_open, 'reuse_port': shadowsocks_reuse_port, 'no_delay': shadowsocks_no_delay, 'mptcp': shadowsocks_mptcp, 'ebpf': shadowsocks_ebpf, 'obfs': shadowsocks_obfs, 'obfs_plugin': shadowsocks_obfs_plugin, 'obfs_type': shadowsocks_obfs_type}, 'glorytun': {'key': glorytun_key, 'udp': {'host_ip': glorytun_udp_host_ip, 'client_ip': glorytun_udp_client_ip}, 'tcp': {'host_ip': glorytun_tcp_host_ip, 'client_ip': glorytun_tcp_client_ip}, 'port': glorytun_port, 'chacha': glorytun_chacha}, 'dsvpn': {'key': dsvpn_key, 'host_ip': dsvpn_host_ip, 'client_ip': dsvpn_client_ip, 'port': dsvpn_port}, 'openvpn': {'key': openvpn_key, 'client_key': openvpn_client_key, 'client_crt': openvpn_client_crt, 'client_ca': openvpn_client_ca, 'host_ip': openvpn_host_ip, 'client_ip': openvpn_client_ip, 'port': openvpn_port, 'cipher': openvpn_cipher},'wireguard': {'key': wireguard_key, 'host_ip': wireguard_host_ip, 'port': wireguard_port, 'psk': True, 'client_key': wireguard_client_key, 'client_ip': wireguard_client_ip, 'client_port': wireguard_client_port}, 'amneziawg': amneziawg, 'mlvpn': {'key': mlvpn_key, 'host_ip': mlvpn_host_ip, 'client_ip': mlvpn_client_ip,'timeout': mlvpn_timeout,'reorder_buffer_size': mlvpn_reorder_buffer_size,'loss_tolerence': mlvpn_loss_tolerence,'cleartext_data': mlvpn_cleartext_data}, 'mqvpn': {'key': mqvpn_key, 'host_ip': mqvpn_host_ip, 'client_ip': mqvpn_client_ip, 'fixed_ip': mqvpn_fixed_ip, 'port': mqvpn_port, 'scheduler': mqvpn_scheduler, 'fec_enable': mqvpn_fec_enable, 'fec_scheme': mqvpn_fec_scheme, 'reinjection_control': mqvpn_reinjection_control, 'reinjection_mode': mqvpn_reinjection_mode, 'cc': mqvpn_cc, 'path_mtu': mqvpn_path_mtu, 'pmtud': mqvpn_pmtud, 'tun_offload': mqvpn_tun_offload, 'tun_gro': mqvpn_tun_gro, 'reorder': mqvpn_reorder, 'reorder_rules': mqvpn_reorder_rules, 'pinned_pubkey': mqvpn_pinned_pubkey}, 'shorewall': {'redirect_ports': shorewall_redirect}, 'mptcp': {'enabled': mptcp_enabled, 'checksum': mptcp_checksum, 'path_manager': mptcp_path_manager, 'scheduler': mptcp_scheduler, 'syn_retries': mptcp_syn_retries, 'version': mptcp_version, 'close_timeout': mptcp_close_timeout, 'pm_type': mptcp_pm_type, 'stale_loss_cnt': mptcp_stale_loss_cnt, 'syn_retrans_before_tcp_fallback': mptcp_syn_retrans_before_tcp_fallback, 'bbr_loss_thresh': read_proc(_BBR_LOSS_THRESH)}, 'network': {'congestion_control': congestion_control, 'ipv6_network': ipv6_network, 'ipv6': ipv6_addr, 'ipv4': ipv4_addr, 'domain': vps_domain, 'internet': internet}, 'vpn': {'available': available_vpn, 'current': vpn, 'remoteip': vpn_remote_ip, 'localip': vpn_local_ip, 'rx': vpn_traffic_rx, 'tx': vpn_traffic_tx}, 'iperf': {'user': 'openmptcprouter', 'password': 'openmptcprouter', 'key': iperf3_key}, 'pihole': {'state': pihole}, 'user': {'name': username, 'permission': user_permissions}, 'ip6in4': {'localip': localip6, 'remoteip': remoteip6, 'ula': ula}, 'vxlan': get_vxlan_config(username, userid, omr_config_data), 'client2client': {'enabled': client2client, 'lanips': alllanips}, 'gre_tunnel': {'enabled': gre_tunnel, 'config': gre_tunnel_conf}, 'v2ray': {'enabled': v2ray, 'config': v2ray_conf, 'tx': v2ray_tx, 'rx': v2ray_rx},'xray': {'enabled': xray, 'config': xray_conf, 'tx': xray_tx, 'rx': xray_rx},'shadowsocks_go': {'enabled': shadowsocks_go, 'config': shadowsocks_go_conf,'tx': ss_go_tx, 'rx': ss_go_rx}, 'proxy': {'available': available_proxy, 'current': proxy}, 'softethervpn': {'enabled': softether, 'port': softether_port, 'password': softether_password, 'cipher': softether_cipher, 'host_ip': softether_host_ip, 'client_ip': softether_client_ip},'localvpn': localvpn}
 
 # Set shadowsocks config
 class OBFSPLUGIN(str, Enum):
@@ -6022,13 +6038,10 @@ def _configured_server_ports(proto):
             if listen.startswith('127.') or listen == '::1' or proto not in _proxy_inbound_networks(inbound):
                 continue
             spans.extend(_proxy_inbound_ports(inbound))
-    if proto == 'udp' and os.path.isfile('/etc/mqvpn/server.json'):
-        try:
-            with open('/etc/mqvpn/server.json') as f:
-                listen = str(json.load(f).get('listen', '0.0.0.0:443'))
-            spans.append((int(listen.rsplit(':', 1)[-1]),) * 2)
-        except (OSError, ValueError, AttributeError):
-            pass  # no MQVPN port known
+    if proto == 'udp' and os.path.isfile(MQVPN_SERVER_FILE):
+        mqvpn_port = _mqvpn_listen_port()
+        if mqvpn_port is not None:
+            spans.append((mqvpn_port,) * 2)
     return spans
 
 def _dnat_entries(omr_config_data, proto, first, last, families=None, exclude=None):
@@ -7142,7 +7155,7 @@ def _installed_vpn_types():
         installed.append(VPN.dsvpn.value)
     if os.path.isfile('/etc/mlvpn/mlvpn0.conf'):
         installed.append(VPN.mlvpn.value)
-    if os.path.isfile('/etc/mqvpn/server.json'):
+    if os.path.isfile(MQVPN_SERVER_FILE):
         installed.append(VPN.mqvpn.value)
     if os.path.isfile('/var/lib/softether/vpn_server.config'):
         installed.append(VPN.softether.value)
@@ -7829,8 +7842,7 @@ def _mqvpn_control_addr():
     the value is malformed.
     """
     try:
-        with open('/etc/mqvpn/server.json') as f:
-            listen = json.load(f).get('control_listen')
+        listen = _mqvpn_server_cfg().get('control_listen')
     except Exception as e:
         LOG.debug("MQVPN control_listen read error (" + str(e) + ")")
         return MQVPN_CONTROL_DEFAULT
@@ -7892,8 +7904,9 @@ def _mqvpn_status():
             return _mqvpn_status_cache['status'] or None
         status = mqvpn_api({'cmd': 'get_status'})
         if not status.get('ok'):
-            # Past 128 KB the daemon answers 'response too large': every
-            # user's traffic read 0, and nothing said why
+            # Logged: every user's traffic read 0, and nothing said why.
+            # 'response too large' (past 128 KB) was one; mqvpn 0.19.2 sizes
+            # its buffer for 253 users with every path, it no longer comes.
             LOG.warning("MQVPN get_status failed: %s", log_safe(status.get('error', status)))
             status = {}
         _mqvpn_status_cache.update(at=time.monotonic(), status=status)
@@ -7903,7 +7916,7 @@ def _mqvpn_user_bytes(username):
     """(rx, tx) of *username*'s MQVPN sessions, from the daemon. MQVPN is
     one server on one device (mqvpn0): mqvpn<userid> did not exist, every
     user read 0 and the main router everyone's traffic."""
-    if not os.path.isfile('/etc/mqvpn/server.json'):
+    if not os.path.isfile(MQVPN_SERVER_FILE):
         return 0, 0
     status = _mqvpn_status() or {}
     rx = tx = 0
@@ -8029,7 +8042,7 @@ def mqvpn_set_config(*, params: MQVPN, current_user: User = Depends(get_current_
         return {'result': 'permission', 'reason': 'Read only user', 'route': 'mqvpn'}
     if not _is_server_admin(current_user):
         return _server_wide_refusal('mqvpn')
-    if not os.path.isfile('/etc/mqvpn/server.json'):
+    if not os.path.isfile(MQVPN_SERVER_FILE):
         return {'result': 'warning', 'reason': 'MQVPN is not installed', 'route': 'mqvpn'}
     with _omr_config_lock():
         result, restart = _mqvpn_set_config_locked(params, current_user)
@@ -8041,8 +8054,7 @@ def mqvpn_set_config(*, params: MQVPN, current_user: User = Depends(get_current_
 
 def _mqvpn_set_config_locked(params, current_user):
     """(answer, whether mqvpn has to restart)."""
-    with open('/etc/mqvpn/server.json') as f:
-        mqvpn_cfg = json.load(f)
+    mqvpn_cfg = _mqvpn_server_cfg()
     # The content, not the file's bytes: add_mqvpn, remove_mqvpn and the
     # resume write it with indent=2, this with 4, and the next /mqvpn
     # restarted mqvpn, every session of every user cut, for no change
@@ -8095,7 +8107,7 @@ def _mqvpn_set_config_locked(params, current_user):
         mqvpn_cfg['reorder_rules'] = [r.model_dump(mode='json') for r in params.reorder_rules]
     changed = mqvpn_cfg != initial
     if changed:
-        _atomic_write_json('/etc/mqvpn/server.json', mqvpn_cfg, indent=2)
+        _atomic_write_json(MQVPN_SERVER_FILE, mqvpn_cfg, indent=2)
     error = _fw_open_service_port(current_user, params.port, 'mqvpn', (('udp', 4), ('udp', 6)))
     if error:
         return {'result': 'error', 'reason': error, 'route': 'mqvpn'}, changed
@@ -8112,7 +8124,7 @@ class MQVPNUser(BaseModel):
 def mqvpn_user_set_config(*, params: MQVPNUser, current_user: User = Depends(get_current_user)):
     if current_user.permissions not in ("admin",):
         return {'result': 'permission', 'reason': 'Admin only', 'route': 'mqvpn_user'}
-    if not os.path.isfile('/etc/mqvpn/server.json'):
+    if not os.path.isfile(MQVPN_SERVER_FILE):
         return {'result': 'warning', 'reason': 'MQVPN is not installed', 'route': 'mqvpn_user'}
     with _omr_config_lock():
         result, restart = _mqvpn_user_set_config_locked(params)
@@ -8122,8 +8134,7 @@ def mqvpn_user_set_config(*, params: MQVPNUser, current_user: User = Depends(get
 
 def _mqvpn_user_set_config_locked(params):
     """(answer, whether mqvpn has to restart)."""
-    with open('/etc/mqvpn/server.json') as f:
-        mqvpn_cfg = json.load(f)
+    mqvpn_cfg = _mqvpn_server_cfg()
     initial = copy.deepcopy(mqvpn_cfg)   # the content, as /mqvpn
     users = mqvpn_cfg.get('users', [])
     user_entry = next((u for u in users if u.get('name') == params.username), None)
@@ -8150,7 +8161,7 @@ def _mqvpn_user_set_config_locked(params):
         user_entry.pop('fixed_ip', None)
     changed = mqvpn_cfg != initial
     if changed:
-        _atomic_write_json('/etc/mqvpn/server.json', mqvpn_cfg, indent=2)
+        _atomic_write_json(MQVPN_SERVER_FILE, mqvpn_cfg, indent=2)
     return {'result': 'done', 'reason': 'changes applied', 'route': 'mqvpn_user'}, changed
 
 # List MQVPN users. Three views that can legitimately differ:
@@ -8163,10 +8174,9 @@ def _mqvpn_user_set_config_locked(params):
 def mqvpn_users(current_user: User = Depends(get_current_user)):
     if current_user.permissions not in ("admin",):
         return {'result': 'permission', 'reason': 'Admin only', 'route': 'mqvpn_users'}
-    if not os.path.isfile('/etc/mqvpn/server.json'):
+    if not os.path.isfile(MQVPN_SERVER_FILE):
         return {'result': 'warning', 'reason': 'MQVPN is not installed', 'route': 'mqvpn_users'}
-    with open('/etc/mqvpn/server.json') as f:
-        mqvpn_cfg = json.load(f)
+    mqvpn_cfg = _mqvpn_server_cfg()
     configured = {}
     for u in mqvpn_cfg.get('users', []):
         if isinstance(u, dict) and u.get('name'):
@@ -8327,8 +8337,7 @@ def _mqvpn_path_policy_sync(username, desired, field, cmd, route):
     src/path_entry_internal.h path_entry_t.weight), in server.json under
     the config lock, then live with *cmd* once it is released."""
     with _omr_config_lock():
-        with open('/etc/mqvpn/server.json') as f:
-            mqvpn_cfg = json.load(f)
+        mqvpn_cfg = _mqvpn_server_cfg()
         policy = mqvpn_cfg.setdefault('path_policy', [])
         initial_policy = json.dumps(policy, sort_keys=True)
         pushes = []
@@ -8342,7 +8351,7 @@ def _mqvpn_path_policy_sync(username, desired, field, cmd, route):
         if error:
             return {'result': 'error', 'reason': error, 'route': route}
         if json.dumps(policy, sort_keys=True) != initial_policy:
-            _atomic_write_json('/etc/mqvpn/server.json', mqvpn_cfg, indent=2)
+            _atomic_write_json(MQVPN_SERVER_FILE, mqvpn_cfg, indent=2)
     warnings = _mqvpn_push(pushes)
     if warnings:
         return {'result': 'warning', 'reason': '; '.join(warnings), 'route': route}
@@ -8359,7 +8368,7 @@ class MQVPNDscpParams(BaseModel):
 def mqvpn_dscp(*, params: MQVPNDscpParams, current_user: User = Depends(get_current_user)):
     if current_user.permissions == "ro":
         return {'result': 'permission', 'reason': 'Read only user', 'route': 'mqvpn_dscp'}
-    if not os.path.isfile('/etc/mqvpn/server.json'):
+    if not os.path.isfile(MQVPN_SERVER_FILE):
         return {'result': 'warning', 'reason': 'MQVPN is not installed', 'route': 'mqvpn_dscp'}
     if len(params.pins) > MQVPN_MAX_PINS:
         return {'result': 'error', 'reason': 'Too many interfaces', 'route': 'mqvpn_dscp'}
@@ -8386,7 +8395,7 @@ class MQVPNWeightParams(BaseModel):
 def mqvpn_weight(*, params: MQVPNWeightParams, current_user: User = Depends(get_current_user)):
     if current_user.permissions == "ro":
         return {'result': 'permission', 'reason': 'Read only user', 'route': 'mqvpn_weight'}
-    if not os.path.isfile('/etc/mqvpn/server.json'):
+    if not os.path.isfile(MQVPN_SERVER_FILE):
         return {'result': 'warning', 'reason': 'MQVPN is not installed', 'route': 'mqvpn_weight'}
     if len(params.weights) > MQVPN_MAX_PINS:
         return {'result': 'error', 'reason': 'Too many interfaces', 'route': 'mqvpn_weight'}
@@ -8496,24 +8505,31 @@ def softethervpn(*, params: SoftEtherVPN, current_user: User = Depends(get_curre
 class WireGuardPeer(BaseModel):
     ip: str
     key: str
+    # The tunnel's preshared key, mixed into its session keys: X25519 alone
+    # gives a recorded session to a future quantum computer. It comes over
+    # this API's TLS, whose key exchange is ML-KEM hybrid.
+    psk: str = ''
 
 class WireGuard(BaseModel):
     peers: List[WireGuardPeer] = []
+
+def _wg_key_valid(key):
+    """True if *key* is a WireGuard key wg takes: 32 bytes in canonical base64.
+    b64decode() ignores the 2 unused low bits of the last character, wg does
+    not, and refused the whole wg0.conf (for every user) over one router's
+    key with them set."""
+    try:
+        return isinstance(key, str) and len(key) == 44 and \
+            base64.b64encode(base64.b64decode(key, validate=True)).decode() == key
+    except (binascii.Error, ValueError):
+        return False
 
 def _wireguard_peer_error(key, ip):
     """None if a peer can be written into wg0.conf, else the reason it can't.
     The file is one `Key = value` per line and wg-quick runs the hook
     directives of an [Interface] section as root, so a newline in either
     value would add one."""
-    # Canonical base64 only: b64decode() ignores the 2 unused low bits of
-    # the last character, wg does not, and refused the whole wg0.conf (for
-    # every user) over one router's key with them set.
-    try:
-        valid_key = isinstance(key, str) and len(key) == 44 and \
-            base64.b64encode(base64.b64decode(key, validate=True)).decode() == key
-    except (binascii.Error, ValueError):
-        valid_key = False
-    if not valid_key:
+    if not _wg_key_valid(key):
         return 'Invalid key'
     if _wireguard_peer_nets(ip) is None:
         return 'Invalid ip'
@@ -8539,18 +8555,69 @@ WIREGUARD_SERVER_IP = ipaddress.ip_address('10.255.247.1')
 # A router has one WireGuard interface to this server, a few at most
 WIREGUARD_MAX_USER_PEERS = 8
 
-def _wireguard_peer_in_vpn(ip):
+# MPTCP over VPN's two tunnels: WireGuard's wg0, and AmneziaWG's (WireGuard
+# with junk packets and other headers, for networks where DPI blocks it) on
+# a server interface of its own. wg-awg0 is in the "wg*" VPN interfaces of
+# the firewall. Each user keeps the peers of each in its own key.
+_WG_VARIANTS = {
+    'wireguard': {'conf': '/etc/wireguard/wg0.conf', 'dev': 'wg0', 'tool': 'wg',
+                  'net': WIREGUARD_NET, 'server_ip': WIREGUARD_SERVER_IP,
+                  'peers': 'wireguard_peers', 'name': 'Wireguard'},
+    'amneziawg': {'conf': '/etc/amnezia/amneziawg/wg-awg0.conf', 'dev': 'wg-awg0', 'tool': 'awg',
+                  'net': ipaddress.ip_network('10.255.245.0/24'), 'server_ip': ipaddress.ip_address('10.255.245.1'),
+                  'peers': 'amneziawg_peers', 'name': 'AmneziaWG'},
+}
+# What awg reads of [Interface] besides WireGuard's: the obfuscation
+# settings, which a router must use as they are (H1-H4, S1-S4) or may (Jc,
+# Jmin, Jmax, I1-I5)
+_AWG_PARAMS = ('jc', 'jmin', 'jmax', 's1', 's2', 's3', 's4', 'h1', 'h2', 'h3', 'h4', 'i1', 'i2', 'i3', 'i4', 'i5')
+
+def _amneziawg_config():
+    """/config's amneziawg: the server's key, address, port and obfuscation
+    settings, empty when AmneziaWG isn't installed."""
+    variant = _WG_VARIANTS['amneziawg']
+    # psk: /amneziawg takes a preshared key per peer (see WireGuardPeer)
+    config = {'key': '', 'host_ip': str(variant['server_ip']), 'port': '', 'psk': True}
+    try:
+        with open('/etc/amnezia/amneziawg/vpn-server-public.key') as key_file:
+            config['key'] = key_file.read().strip()
+        with open(variant['conf']) as conf_file:
+            conf_lines = conf_file.read().splitlines()
+    except OSError:
+        return config
+    for line in conf_lines:
+        header = _WG_SECTION_RE.fullmatch(line)
+        if header and header.group(1).lower() != 'interface':
+            break
+        key, sep, value = line.partition('=')
+        key = key.strip().lower()
+        if sep and key in _AWG_PARAMS:
+            config[key] = value.strip()
+        elif sep and key == 'listenport':
+            config['port'] = value.strip()
+    return config
+
+def _wireguard_peer_in_vpn(ip, variant='wireguard'):
     """True if every AllowedIPs of a peer is one router address of the
-    WireGuard VPN, False too when one isn't an address or prefix."""
+    WireGuard (or AmneziaWG) VPN, False too when one isn't an address or prefix."""
+    vpn_net, server_ip = _WG_VARIANTS[variant]['net'], _WG_VARIANTS[variant]['server_ip']
     nets = _wireguard_peer_nets(ip)
     if not nets:
         return False
     for net in nets:
-        if net.version != 4 or net.num_addresses != 1 or not net.subnet_of(WIREGUARD_NET):
+        if net.version != 4 or net.num_addresses != 1 or not net.subnet_of(vpn_net):
             return False
-        if net.network_address in (WIREGUARD_NET.network_address, WIREGUARD_NET.broadcast_address, WIREGUARD_SERVER_IP):
+        if net.network_address in (vpn_net.network_address, vpn_net.broadcast_address, server_ip):
             return False
     return True
+
+def _addr_in_nets(value, nets):
+    """True if *value* is an address in one of *nets*."""
+    try:
+        addr = ipaddress.ip_address(value)
+    except (TypeError, ValueError):
+        return False
+    return any(addr in net for net in nets)
 
 def _wireguard_peers_conflict(peers, others):
     """Reason the caller's *peers* can't be applied next to *others* (the peers
@@ -8567,14 +8634,27 @@ def _wireguard_peers_conflict(peers, others):
                 return 'Address already used by another user'
     return None
 
-def _write_wireguard_conf(config_data):
+def _write_wireguard_conf(config_data, variants=None):
+    """Rewrite wg0.conf, and AmneziaWG's, from the peers every user owns
+    (see _WG_VARIANTS); a variant not installed is left out. False when one
+    of *variants* (all by default) wasn't applied."""
+    applied = True
+    for variant in variants or _WG_VARIANTS:
+        if os.path.isfile(_WG_VARIANTS[variant]['conf']):
+            applied = _write_wg_variant_conf(config_data, variant) and applied
+        elif variants:
+            applied = False
+    return applied
+
+def _write_wg_variant_conf(config_data, variant):
     """Rewrite wg0.conf from the WireGuard peers every user owns (each user's
     'wireguard_peers'), keeping its [Interface], and apply it when it changed.
     Peers nobody owns -- a release before per-user peers kept only the last
     caller's -- are dropped: each router re-posts its own at every sync."""
-    if not os.path.isfile('/etc/wireguard/wg0.conf'):
-        return False
-    with open(r'/etc/wireguard/wg0.conf') as conf_file:
+    conf, dev, tool = _WG_VARIANTS[variant]['conf'], _WG_VARIANTS[variant]['dev'], _WG_VARIANTS[variant]['tool']
+    vpn_net, server_ip = _WG_VARIANTS[variant]['net'], _WG_VARIANTS[variant]['server_ip']
+    interface_keys = _WG_TOOL_INTERFACE_KEYS + (_AWG_PARAMS if variant == 'amneziawg' else ())
+    with open(conf) as conf_file:
         conf_lines = conf_file.read().splitlines()
     # [Interface] is kept line for line: wg-quick brings wg0 up from this
     # file, and only kept ListenPort and PrivateKey, its Address and
@@ -8591,7 +8671,7 @@ def _write_wireguard_conf(config_data):
         interface.append(line)
         key, sep, value = line.partition('=')
         key = key.strip().lower()
-        if sep and key in _WG_TOOL_INTERFACE_KEYS:
+        if sep and key in interface_keys:
             wg_interface.append(line.strip())
             if key == 'listenport':
                 wg_port = value.strip()
@@ -8599,33 +8679,35 @@ def _write_wireguard_conf(config_data):
         interface.pop()
     if not any(line.partition('=')[0].strip().lower() == 'address' for line in interface):
         # Lost to a release that only kept those two: the installer's.
-        interface.append('Address = {}/{}'.format(WIREGUARD_SERVER_IP, WIREGUARD_NET.prefixlen))
+        interface.append('Address = {}/{}'.format(server_ip, vpn_net.prefixlen))
 
     n = io.StringIO()
     peers = io.StringIO()
     for username, user_config in config_data.get('users', [{}])[0].items():
         if _user_disabled(user_config):
             continue   # its peers come back when it is enabled
-        for peer in user_config.get('wireguard_peers', []):
-            if _wireguard_peer_error(peer.get('key'), peer.get('ip')) or not _wireguard_peer_in_vpn(peer.get('ip')):
-                LOG.warning("Ignoring invalid WireGuard peer of user %s", log_safe(username))
+        for peer in user_config.get(_WG_VARIANTS[variant]['peers'], []):
+            if _wireguard_peer_error(peer.get('key'), peer.get('ip')) or not _wireguard_peer_in_vpn(peer.get('ip'), variant):
+                LOG.warning("Ignoring invalid %s peer of user %s", _WG_VARIANTS[variant]['name'], log_safe(username))
                 continue
             peers.write('\n')
             peers.write('[Peer]\n')
             peers.write('PublicKey  = ' + peer['key'] + '\n')
+            if _wg_key_valid(peer.get('psk')):
+                peers.write('PresharedKey = ' + peer['psk'] + '\n')
             # The validated parts, not the raw value (see _wireguard_peer_nets).
             peers.write('AllowedIPs = ' + ', '.join(part.strip(' ') for part in peer['ip'].split(',')) + '\n')
     n.write('\n'.join(interface) + '\n' + peers.getvalue())
     # wg0.conf holds the server's private key: 0600 if it is ever created.
-    _atomic_write_text('/etc/wireguard/wg0.conf', n.getvalue(), new_mode=0o600)
+    _atomic_write_text(conf, n.getvalue(), new_mode=0o600)
     # The file records desired state, not whether wg accepted it. Reconcile
     # even an unchanged file so a failed removal is retried at the next sync.
-    applied = _wg_syncconf('\n'.join(['[Interface]'] + wg_interface) + '\n' + peers.getvalue())
+    applied = _wg_syncconf('\n'.join(['[Interface]'] + wg_interface) + '\n' + peers.getvalue(), tool, dev)
     if wg_port:
-        _wireguard_port_to_main_router(str(wg_port))
+        _wireguard_port_to_main_router(str(wg_port), variant)
     return applied is not False
 
-def _wireguard_port_to_main_router(port):
+def _wireguard_port_to_main_router(port, name='wireguard'):
     """Open wg0's port as the main router's, and only there. It was opened
     as whoever's /wireguard first changed wg0.conf: removed, that user took
     the port of every user's WireGuard along (teardown calls this with no
@@ -8635,34 +8717,35 @@ def _wireguard_port_to_main_router(port):
                  if isinstance(udata, dict) and _is_primary_userid(udata.get('userid'))), None)
     if main is None:
         return
-    for name, udata in users.items():
+    fwname = name
+    for username, udata in users.items():
         for entry in (udata.get('fw_ports') or []) if isinstance(udata, dict) else []:
-            if entry.get('name') == 'wireguard' and entry.get('proto') == 'udp' and entry.get('fwtype') == 'ACCEPT' \
-               and (name != main or str(entry.get('port')) != port):
-                _fw_port_del(name, str(entry.get('port')), 'udp', 'wireguard', 'ACCEPT', entry.get('family', 4))
-    shorewall_add_port(types.SimpleNamespace(username=main), port, 'udp', 'wireguard')
+            if entry.get('name') == fwname and entry.get('proto') == 'udp' and entry.get('fwtype') == 'ACCEPT' \
+               and (username != main or str(entry.get('port')) != port):
+                _fw_port_del(username, str(entry.get('port')), 'udp', fwname, 'ACCEPT', entry.get('family', 4))
+    shorewall_add_port(types.SimpleNamespace(username=main), port, 'udp', fwname)
 
 # What `wg` reads of [Interface]; Address, SaveConfig, DNS, MTU, PostUp...
 # are wg-quick's, and `wg setconf/syncconf` refuses a file with them.
 _WG_SECTION_RE = re.compile(r'\s*\[\s*([A-Za-z]+)\s*\]\s*')
 _WG_TOOL_INTERFACE_KEYS = ('privatekey', 'listenport', 'fwmark')
 
-def _wg_syncconf(text):
+def _wg_syncconf(text, tool='wg', dev='wg0'):
     """Apply *text*, a config `wg` reads, to the running wg0: syncconf keeps
     the sessions of the peers it doesn't change, where setconf reset them."""
     path = None
     try:
         # 0600: it holds the server's private key
-        with tempfile.NamedTemporaryFile('w', prefix='omr-wg0-', suffix='.conf', delete=False) as f:
+        with tempfile.NamedTemporaryFile('w', prefix='omr-' + dev + '-', suffix='.conf', delete=False) as f:
             path = f.name
             f.write(text)
-        result = subprocess.run(["wg", "syncconf", "wg0", path], capture_output=True, text=True, check=False)
+        result = subprocess.run([tool, "syncconf", dev, path], capture_output=True, text=True, check=False)
         if result.returncode != 0:
-            LOG.warning("wg syncconf wg0 failed: %s", log_safe((result.stderr or result.stdout or '').strip()))
+            LOG.warning("%s syncconf %s failed: %s", tool, dev, log_safe((result.stderr or result.stdout or '').strip()))
             return False
         return True
     except OSError as exception:
-        LOG.warning("wg syncconf wg0 not run (%s)", exception)
+        LOG.warning("%s syncconf %s not run (%s)", tool, dev, exception)
         return False
     finally:
         if path:
@@ -8673,8 +8756,16 @@ def _wg_syncconf(text):
 
 @app.post('/wireguard', summary="Modify Wireguard configuration")
 def wireguard(*, params: WireGuard, current_user: User = Depends(get_current_user)):
+    return _set_wg_peers(params, current_user, 'wireguard')
+
+@app.post('/amneziawg', summary="Modify AmneziaWG configuration")
+def amneziawg(*, params: WireGuard, current_user: User = Depends(get_current_user)):
+    return _set_wg_peers(params, current_user, 'amneziawg')
+
+def _set_wg_peers(params, current_user, variant):
+    route, peers_key, name = variant, _WG_VARIANTS[variant]['peers'], _WG_VARIANTS[variant]['name']
     if current_user.permissions == "ro":
-        return {'result': 'permission', 'reason': 'Read only user', 'route': 'wireguard'}
+        return {'result': 'permission', 'reason': 'Read only user', 'route': route}
     # The router sends the address of each of its WireGuard interfaces, the
     # ones to other servers too: only those of this server's VPN are peers.
     # Left out before the key check: one interface to another server, its
@@ -8684,39 +8775,56 @@ def wireguard(*, params: WireGuard, current_user: User = Depends(get_current_use
     peers = []
     for peer in params.peers:
         if _wireguard_peer_nets(peer.ip) is None:
-            return {'result': 'error', 'reason': 'Invalid ip', 'route': 'wireguard'}
-        if not _wireguard_peer_in_vpn(peer.ip):
+            return {'result': 'error', 'reason': 'Invalid ip', 'route': route}
+        if not _wireguard_peer_in_vpn(peer.ip, variant):
             continue
         error = _wireguard_peer_error(peer.key, peer.ip)
+        if not error and peer.psk and not _wg_key_valid(peer.psk):
+            error = 'Invalid preshared key'
         if error:
-            return {'result': 'error', 'reason': error, 'route': 'wireguard'}
-        peers.append({'ip': peer.ip, 'key': peer.key})
+            return {'result': 'error', 'reason': error, 'route': route}
+        # Only when set: the peers of a router without one compare equal to
+        # what an older release stored, and aren't rewritten
+        peers.append({'ip': peer.ip, 'key': peer.key, **({'psk': peer.psk} if peer.psk else {})})
     if len(peers) > WIREGUARD_MAX_USER_PEERS:
         # one router took the addresses of the whole /24, every other router
         # was then refused its own
-        return {'result': 'error', 'reason': 'Too many peers', 'route': 'wireguard'}
-    if not os.path.isfile('/etc/wireguard/wg0.conf'):
-        return {'result': 'error', 'reason': 'Wireguard config not found', 'route': 'wireguard'}
+        return {'result': 'error', 'reason': 'Too many peers', 'route': route}
+    if not os.path.isfile(_WG_VARIANTS[variant]['conf']):
+        return {'result': 'error', 'reason': name + ' config not found', 'route': route}
     # The conflict check, the store and wg0.conf in one go: two routers
     # syncing together could otherwise both pass the check, or render the
     # file without the other's new peers.
     with _omr_config_lock():
         config_data = read_omr_config()
         if not config_data or current_user.username not in config_data['users'][0]:
-            return {'result': 'error', 'reason': 'Config file not readable', 'route': 'wireguard'}
+            return {'result': 'error', 'reason': 'Config file not readable', 'route': route}
         # wg0.conf is shared by every user: the caller replaces its own peers only.
         users = config_data['users'][0]
         others = [peer for username, user_config in users.items() if username != current_user.username
-                  for peer in user_config.get('wireguard_peers', [])]
+                  for peer in user_config.get(peers_key, [])]
         error = _wireguard_peers_conflict(peers, others)
         if error:
-            return {'result': 'error', 'reason': error, 'route': 'wireguard'}
-        if users[current_user.username].get('wireguard_peers') != peers:
-            modif_config_user(current_user.username, {'wireguard_peers': peers})
-            users[current_user.username]['wireguard_peers'] = peers
-        if not _write_wireguard_conf(config_data):
-            return {'result': 'error', 'reason': 'Wireguard live configuration not applied', 'route': 'wireguard'}
-    return {'result': 'done', 'reason': 'changes applied', 'route': 'wireguard'}
+            return {'result': 'error', 'reason': error, 'route': route}
+        # Another router's address in these peers' nets, posted by /vpnips
+        # before the peer was: wg routes it to this router now, which got
+        # that router's DNATs, its own /vpnips refused.
+        userid = int(current_user.userid if current_user.userid is not None else 0)
+        own = _userid_names(users, userid) | {current_user.username}
+        nets = [net for peer in peers for net in _wireguard_peer_nets(peer['ip'])]
+        stale = {other: ucfg['vpnremoteip'] for other, ucfg in users.items()
+                 if other not in own and _addr_in_nets(ucfg.get('vpnremoteip'), nets)}
+        if stale:
+            _drop_stale_remoteip(users, list(stale))
+            _nft_sync_ports()
+            for addr in stale.values():
+                _flush_conntrack_reply_src(addr)
+        if users[current_user.username].get(peers_key) != peers:
+            modif_config_user(current_user.username, {peers_key: peers})
+            users[current_user.username][peers_key] = peers
+        if not _write_wireguard_conf(config_data, [variant]):
+            return {'result': 'error', 'reason': name + ' live configuration not applied', 'route': route}
+    return {'result': 'done', 'reason': 'changes applied', 'route': route}
 
 class ByPass(BaseModel):
     ipv4s: List[str] = []
@@ -9388,8 +9496,7 @@ def _mqvpn_fixed_ips():
     """{fixed address: user name} of MQVPN's server.json, and of the
     suspended users."""
     try:
-        with open('/etc/mqvpn/server.json') as f:
-            entries = json.load(f).get('users', [])
+        entries = _mqvpn_server_cfg().get('users', [])
     except (OSError, ValueError, AttributeError):
         entries = []
     entries = list(entries) + [{'name': name, 'fixed_ip': addr} for addr, name in _mqvpn_suspended_fixed_ips().items()]
@@ -9456,7 +9563,7 @@ def _remoteip_owner_error(users, userid, remoteip, leases=None):
     for name, ucfg in users.items():
         if name in own:
             continue
-        for peer in ucfg.get('wireguard_peers') or []:
+        for peer in (ucfg.get('wireguard_peers') or []) + (ucfg.get('amneziawg_peers') or []):
             if any(net.version == 4 and addr in net for net in (_wireguard_peer_nets(peer.get('ip')) or [])):
                 return taken
     holder = _mqvpn_fixed_ips().get(str(addr))
@@ -9503,11 +9610,40 @@ def _log_vpnips_refusal(username, error, detail):
     _vpnips_refusals_logged[key] = now
     LOG.warning("/vpnips of user %s: %s (%s)", log_safe(username), error.get('reason'), log_safe(detail))
 
-def _vpnips_error(omr_config_data, current_user, remoteip, localip, localip6, remoteip6, leases=None):
+def _mqvpn_holder(mqvpn, remoteip):
+    """The configured user whose MQVPN session has *remoteip* now, None if
+    none does or the daemon doesn't tell (before mqvpn 0.21.0, or a session
+    of the global key, user "(global)")."""
+    holder = (mqvpn[2] or {}).get(remoteip) if mqvpn is not None else None
+    return holder if holder != '(global)' else None
+
+def _remoteip_stale(ucfg, holder, own, remoteip, mqvpn):
+    """True if *holder*'s stored router address *remoteip* is no longer its:
+    its access is cut (disabled, its router can't log in to post another),
+    or it is in MQVPN's subnet and one of *own*'s MQVPN sessions has it
+    (*mqvpn*: _mqvpn_sessions()). Kept, mqvpn handed that dynamic address to
+    another router: its /vpnips refused for good, and the holder's DNATs
+    went to it. Without the session's address (mqvpn < 0.21.0), when
+    *holder* has no session while one of *own* has: two live routers that
+    swapped addresses at an mqvpn restart refused each other's for good."""
+    if _user_access_cut(ucfg):
+        return True
+    if mqvpn is None:
+        return False
+    subnet, live, _held = mqvpn
+    if ipaddress.ip_address(remoteip) not in subnet:
+        return False
+    session = _mqvpn_holder(mqvpn, remoteip)
+    if session is not None:
+        return session in own
+    return holder not in live and bool(own & live)
+
+def _vpnips_error(omr_config_data, current_user, remoteip, localip, localip6, remoteip6, leases=None, mqvpn=None):
     """API error if the addresses of a /vpnips request aren't this router's
     to claim, else None. remoteip is the address every DNAT of this user goes
     to. An address another user stored is the caller's all the same when
-    OpenVPN has leased it to the caller (*leases*): the other one's is stale.
+    OpenVPN has leased it to the caller (*leases*), or when the other one's
+    is stale (_remoteip_stale).
     The ULA is checked on its own (_vpnips_ula_error)."""
     userid = current_user.userid
     if userid is None:
@@ -9526,6 +9662,11 @@ def _vpnips_error(omr_config_data, current_user, remoteip, localip, localip6, re
         return {'result': 'error', 'reason': error, 'route': 'vpnips'}
     own = _userid_names(users, userid) | {current_user.username}
     leased = (leases or {}).get(remoteip) in own
+    session = _mqvpn_holder(mqvpn, remoteip)
+    if session is not None and session in users and session not in own:
+        # Another router's session has it: stored for this one, that
+        # router's DNATs came here until it posted its /vpnips
+        return {'result': 'error', 'reason': 'remoteip already used by another user', 'route': 'vpnips'}
     vps_addresses = _vps_ipv4_addresses()
     if remoteip in vps_addresses:
         return {'result': 'error', 'reason': 'Invalid remoteip', 'route': 'vpnips'}
@@ -9537,7 +9678,8 @@ def _vpnips_error(omr_config_data, current_user, remoteip, localip, localip6, re
         # user's localip is not checked: one that is the VPS's was refused
         # above, and any user, read-only too, could store another router's
         # address as its localip and so refuse it to that router.
-        if remoteip == ucfg.get('vpnremoteip') and not leased:
+        if remoteip == ucfg.get('vpnremoteip') and not leased and \
+           not _remoteip_stale(ucfg, other, own, remoteip, mqvpn):
             return {'result': 'error', 'reason': 'remoteip already used by another user', 'route': 'vpnips'}
         if localip == ucfg.get('vpnremoteip'):
             return {'result': 'error', 'reason': 'localip already used by another user', 'route': 'vpnips'}
@@ -9603,7 +9745,7 @@ def _drop_stale_remoteip(users, names):
             userid = int(users[name].get('userid') or 0)
         except (TypeError, ValueError):
             userid = 0
-        LOG.warning("Dropping the stale tunnel address of user %s, leased to another router", log_safe(name))
+        LOG.warning("Dropping the stale tunnel address of user %s, now another router's", log_safe(name))
         _apply_6in4_conf(userid, None)
         _remove_tunnel_unit(f"omr-vxlan@user{userid}", f'/etc/openmptcprouter-vps-admin/omr-vxlan/user{userid}')
 
@@ -9620,10 +9762,30 @@ def vpnips(*, vpnconfig: VPNips, current_user: User = Depends(get_current_user))
     # 2 s timeouts) held every request of every worker meanwhile.
     leases = _openvpn_leases() if vpnconfig.remoteip and vpnconfig.localip and \
         os.path.isfile('/etc/openvpn/tun0.conf') else {}
+    # MQVPN's too, for the same reason
+    mqvpn = _mqvpn_sessions() if vpnconfig.remoteip and vpnconfig.localip else None
     with _omr_config_lock(exclusive=True):
-        return _vpnips_locked(vpnconfig, current_user, leases)
+        return _vpnips_locked(vpnconfig, current_user, leases, mqvpn)
 
-def _vpnips_locked(vpnconfig, current_user, leases):
+def _mqvpn_sessions():
+    """(MQVPN's subnet, the names of the users with a live session, {address:
+    user} of their sessions or None when the daemon doesn't give them, as
+    before mqvpn 0.21.0's vpn_ip), None without MQVPN or when the daemon
+    can't tell."""
+    try:
+        subnet = ipaddress.ip_network(_mqvpn_server_cfg().get('subnet', '10.255.220.0/24'), strict=False)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+    status = _mqvpn_status()
+    if status is None:
+        return None
+    clients = [c for c in status.get('clients') or [] if isinstance(c, dict) and isinstance(c.get('user'), str)]
+    held = None
+    if any('vpn_ip' in c for c in clients):
+        held = {c['vpn_ip']: c['user'] for c in clients if isinstance(c.get('vpn_ip'), str) and c['vpn_ip']}
+    return subnet, {c['user'] for c in clients}, held
+
+def _vpnips_locked(vpnconfig, current_user, leases, mqvpn=None):
     # Read-only users too (the default of /add_user): the router's tunnel
     # addresses are what its 6in4 tunnel and DNATs use, and
     # _vpnips_error() keeps them to the router's own.
@@ -9650,7 +9812,7 @@ def _vpnips_locked(vpnconfig, current_user, leases):
         _log_vpnips_refusal(current_user.username, error, f'localip6 {localip6}, remoteip6 {remoteip6}')
         return error
     omr_config_data = read_omr_config()
-    error = _vpnips_error(omr_config_data, current_user, remoteip, localip, localip6, remoteip6, leases)
+    error = _vpnips_error(omr_config_data, current_user, remoteip, localip, localip6, remoteip6, leases, mqvpn)
     if error:
         _log_vpnips_refusal(current_user.username, error, f'remoteip {remoteip}, localip {localip}')
         return error
@@ -9672,7 +9834,8 @@ def _vpnips_locked(vpnconfig, current_user, leases):
     own = _userid_names(users, userid) | {current_user.username}
     stale = [other for other, ucfg in users.items() if other not in own and ucfg.get('vpnremoteip') == remoteip]
     if stale:
-        # _vpnips_error() let it through: OpenVPN leased it to this router.
+        # _vpnips_error() let it through: OpenVPN leased it to this router,
+        # or the holder's is stale (_remoteip_stale).
         _drop_stale_remoteip(users, stale)
     old_remoteip = omr_config_data['users'][0][current_user.username].get('vpnremoteip')
     remoteip_changed = bool(stale) or 'vpnremoteip' not in omr_config_data['users'][0][current_user.username] or omr_config_data['users'][0][current_user.username]['vpnremoteip'] != remoteip
@@ -10202,7 +10365,7 @@ def add_user(*, params: NewUser, current_user: User = Depends(get_current_user),
         if os.path.isfile('/etc/dsvpn/dsvpn0'):
             LOG.debug("Create user " + log_safe(params.username) + " in DSVPN")
             add_dsvpn(userid)
-        if os.path.isfile('/etc/mqvpn/server.json'):
+        if os.path.isfile(MQVPN_SERVER_FILE):
             LOG.debug("Create user " + log_safe(params.username) + " in MQVPN")
             add_mqvpn(params.username)
         if os.path.isfile('/var/lib/softether/vpn_server.config'):
@@ -10324,11 +10487,15 @@ def _remove_user_resources(username, udata, users):
 def _teardown_user(username, udata, users):
     """Remove a user and everything it has on the VPS: /remove_user, and
     /add_user undoing what it made before one of its steps failed.
-    *users*: every user, this one included when it is saved."""
+    *users*: every user, this one included when it is saved.
+    Returns the services that still have the user: their failures were
+    dropped, /remove_user answered done while the removed router kept its
+    uPSK, certificate or key, and no second /remove_user could find it."""
     userid = int(udata['userid'])
+    failed = []
     _remove_user_resources(username, udata, users)
-    if os.path.isfile('/etc/shadowsocks-go/server.json'):
-        remove_ss_go_user(username)
+    if os.path.isfile('/etc/shadowsocks-go/server.json') and remove_ss_go_user(username) is False:
+        failed.append('shadowsocks-go')
     if os.path.isfile('/etc/v2ray/v2ray-server.json'):
         v2ray_del_user(username)
     if os.path.isfile('/etc/xray/xray-server.json'):
@@ -10341,7 +10508,8 @@ def _teardown_user(username, udata, users):
         # its WAN IPs stayed allowed in the ACL every user shares
         _write_ss_acl()
     if os.path.isfile('/etc/openvpn/tun0.conf'):
-        _openvpn_revoke(username)
+        if _openvpn_revoke(username) is False:
+            failed.append('OpenVPN CRL')
         _openvpn_kill(username)
     if os.path.isfile('/etc/glorytun-tcp/tun0'):
         remove_glorytun_tcp(userid)
@@ -10349,11 +10517,12 @@ def _teardown_user(username, udata, users):
         remove_glorytun_udp(userid)
     if os.path.isfile('/etc/dsvpn/dsvpn0'):
         remove_dsvpn(userid)
-    if os.path.isfile('/etc/mqvpn/server.json'):
-        remove_mqvpn(username)
-    if os.path.isfile('/var/lib/softether/vpn_server.config'):
-        remove_softether_user(username)
-    if udata.get('wireguard_peers'):
+    if os.path.isfile(MQVPN_SERVER_FILE) and remove_mqvpn(username) is False:
+        failed.append('MQVPN')
+    if os.path.isfile('/var/lib/softether/vpn_server.config') and \
+            remove_softether_user(username) is False and _softether_password(udata):
+        failed.append('SoftEther VPN')
+    if udata.get('wireguard_peers') or udata.get('amneziawg_peers'):
         # its peers would otherwise stay in wg0.conf until another user's
         # next /wireguard call, still holding their addresses
         _write_wireguard_conf(read_omr_config())
@@ -10373,11 +10542,12 @@ def _teardown_user(username, udata, users):
     for tunnel in (udata.get('gre_tunnels') or {}).values():
         if isinstance(tunnel, dict) and tunnel.get('remote_ip'):
             _flush_conntrack_reply_src(tunnel['remote_ip'])
+    return failed
 
 @app.post('/remove_user', summary="Remove an user")
 def remove_user(*, params: RemoveUser, current_user: User = Depends(get_current_user), request: Request):
     result = _remove_user(params, current_user)
-    if result['result'] != 'done':
+    if result['result'] not in ('done', 'partial'):
         return result
     # Recreated, the name got this one's metrics history (WAN IPs, BSSIDs).
     # Out of the config lock: its flocks and fsync, or a decision holding
@@ -10406,7 +10576,12 @@ def _remove_user(params, current_user):
         return {'result': 'not allowed', 'reason': 'User without userid', 'route': 'remove_user'}
     if userid == 0:
         return {'result': 'not allowed', 'reason': 'Userid 0 is protected', 'route': 'remove_user'}
-    _teardown_user(params.username, content['users'][0][params.username], content['users'][0])
+    failed = _teardown_user(params.username, content['users'][0][params.username], content['users'][0])
+    if failed:
+        # Gone from the config all the same: shadowsocks-go's is retried at
+        # each start (sync_ss_go_users), the others are for the admin to see
+        LOG.error("User %s removed, still in %s", log_safe(params.username), ', '.join(failed))
+        return {'result': 'partial', 'reason': 'user removed, still in ' + ', '.join(failed), 'route': 'remove_user'}
     return {'result': 'done', 'reason': 'user removed', 'route': 'remove_user'}
 
 def _openvpn_revoke(username):
@@ -10679,8 +10854,7 @@ def _suspend_user_access(username, udata):
 
     def mqvpn():
         with _omr_config_lock(exclusive=True):
-            with open('/etc/mqvpn/server.json') as f:
-                mqvpn_cfg = json.load(f)
+            mqvpn_cfg = _mqvpn_server_cfg()
             entry = next((u for u in mqvpn_cfg.get('users', []) if isinstance(u, dict) and u.get('name') == username), None)
             if entry:
                 suspended.setdefault('mqvpn', {'user': entry, 'path_policy': [e for e in mqvpn_cfg.get('path_policy', [])
@@ -10688,7 +10862,7 @@ def _suspend_user_access(username, udata):
         if entry or 'mqvpn' in suspended:
             if remove_mqvpn(username) is False:
                 raise RuntimeError('MQVPN removal failed')
-    if os.path.isfile('/etc/mqvpn/server.json'):
+    if os.path.isfile(MQVPN_SERVER_FILE):
         step('mqvpn', mqvpn)
 
     def openvpn():
@@ -10757,10 +10931,9 @@ def _resume_user_access(username, udata, suspended):
         except RuntimeError as e:
             LOG.warning("%s: %s", log_safe(username), e)
     mqvpn = suspended.get('mqvpn')
-    if mqvpn and os.path.isfile('/etc/mqvpn/server.json'):
+    if mqvpn and os.path.isfile(MQVPN_SERVER_FILE):
         with _omr_config_lock(exclusive=True):
-            with open('/etc/mqvpn/server.json') as f:
-                mqvpn_cfg = json.load(f)
+            mqvpn_cfg = _mqvpn_server_cfg()
             users = mqvpn_cfg.setdefault('users', [])
             if not any(isinstance(u, dict) and u.get('name') == username for u in users):
                 entry = dict(mqvpn['user'])
@@ -10779,7 +10952,7 @@ def _resume_user_access(username, udata, suspended):
                         LOG.warning("MQVPN path policy full, %d of %s's entries not put back",
                                     len(saved) - room, log_safe(username))
                     policy.extend(saved[:room])
-                _atomic_write_json('/etc/mqvpn/server.json', mqvpn_cfg, indent=2)
+                _atomic_write_json(MQVPN_SERVER_FILE, mqvpn_cfg, indent=2)
         # Its key live; a fixed address only at mqvpn's next start (the
         # control API has no command for it)
         result = mqvpn_api({'cmd': 'add_user', 'name': username, 'key': mqvpn['user'].get('key', '')})
@@ -10824,7 +10997,7 @@ def _suspend_disabled_users():
                 continue
             # A prior wg sync can have failed after its desired file was
             # saved, even when every other suspension step completed.
-            wireguard = wireguard or (_user_disabled(udata) and bool(udata.get('wireguard_peers')))
+            wireguard = wireguard or (_user_disabled(udata) and bool(udata.get('wireguard_peers') or udata.get('amneziawg_peers')))
             if _user_disabled(udata) and _suspension_incomplete(udata):
                 # One user failing left every disabled user after it with
                 # its access
@@ -10895,7 +11068,7 @@ def modify_user(*, params: ModifyUser, current_user: User = Depends(get_current_
     if resume and (udata.get('public_ips') or udata.get('gre_tunnels') or params.username == GRE_DEFAULT_USER) \
             and read_omr_config().get('gre_tunnels', True):
         add_gre_tunnels(params.username)
-    if params.disabled is not None and udata.get('wireguard_peers'):
+    if params.disabled is not None and (udata.get('wireguard_peers') or udata.get('amneziawg_peers')):
         _write_wireguard_conf(read_omr_config())
     LOG.info("User admin (IP: " + request.client.host + ") modified user " + log_safe(params.username))
     if (changes.get('access_suspended') or {}).get('_partial'):
@@ -11195,50 +11368,52 @@ class MPTCPServer(uvicorn.Server):
         await super().serve(sockets=sockets)
 
 
-# Rebuild the dynamic nft chains (user_accept/user_dnat/gre_snat/
-# client2client/dscp_mark/ct_helpers) from persisted state at every process
-# startup -- as add_gre_tunnels() below (nft itself has no persistence
-# of rule content across a ruleset reload/reboot, only omr-admin-config.json
-# does). Runs once per module import, i.e. once per uvicorn worker. A
-# failure here must not stop omr-admin from starting: the API is how the
-# state that broke it gets fixed.
-# Before it: dropping a router address another router has changes the DNATs.
-try:
-    _check_6in4_confs()
-except Exception:
-    LOG.exception("6in4 tunnel check at startup failed")
-# The xray and v2ray users were pushed through these files, world readable,
-# with every key of the inbound in them; nothing writes them anymore
-# (_xray_api, _v2ray_api_adi)
-for _stale in ('/etc/xray/newconfig.json', '/etc/v2ray/newconfig.json'):
+def _startup_sync():
+    """Rebuild the dynamic nft chains (user_accept/user_dnat/gre_snat/
+    client2client/dscp_mark/ct_helpers) from persisted state -- as
+    add_gre_tunnels() below (nft itself has no persistence of rule content
+    across a ruleset reload/reboot, only omr-admin-config.json does).
+    The first step of _lifespan, once per uvicorn worker. It ran at import:
+    uvicorn's workers are spawned, and the main process, then each worker
+    twice (as __mp_main__ and as omradmin) ran it, 5 times with 2 workers,
+    under the exclusive lock and calling ss-go, SoftEther and MQVPN. A
+    failure here must not stop omr-admin from starting: the API is how the
+    state that broke it gets fixed."""
+    # Before it: dropping a router address another router has changes the DNATs.
     try:
-        os.remove(_stale)
-    except OSError:
-        pass
-# Before the GRE tunnels: they leave a suspended user's alone
-try:
-    _suspend_disabled_users()
-except Exception:
-    LOG.exception("Suspending the disabled users at startup failed")
-# Here, once every function is defined: from where the config is read, the
-# xray user of a new tunnel failed (xray_del_user -> _proxy_drop_user, not
-# defined yet). On unless set to false (the installer's GRETUNNELS=no), as
-# omr-service reads it: once only "true" counted, and the default config,
-# without the key, no longer got its tunnels updated.
-# Under the lock, as every worker runs this: one after the other, the next
-# finds the tunnels, their uuids and the rules the one before made, instead
-# of giving each user a uuid per worker.
-if omr_config_data.get('gre_tunnels', True):
-    try:
-        LOG.debug("Add GRE tunnels")
-        with _omr_config_lock(exclusive=True):
-            add_gre_tunnels()
+        _check_6in4_confs()
     except Exception:
-        LOG.exception("GRE tunnels setup at startup failed")
-try:
-    _nft_resync_all()
-except Exception:
-    LOG.exception("firewall resync at startup failed")
+        LOG.exception("6in4 tunnel check at startup failed")
+    # The xray and v2ray users were pushed through these files, world readable,
+    # with every key of the inbound in them; nothing writes them anymore
+    # (_xray_api, _v2ray_api_adi)
+    for stale in ('/etc/xray/newconfig.json', '/etc/v2ray/newconfig.json'):
+        try:
+            os.remove(stale)
+        except OSError:
+            pass
+    # Before the GRE tunnels: they leave a suspended user's alone
+    try:
+        _suspend_disabled_users()
+    except Exception:
+        LOG.exception("Suspending the disabled users at startup failed")
+    # On unless set to false (the installer's GRETUNNELS=no), as
+    # omr-service reads it: once only "true" counted, and the default config,
+    # without the key, no longer got its tunnels updated.
+    # Under the lock, as every worker runs this: one after the other, the next
+    # finds the tunnels, their uuids and the rules the one before made, instead
+    # of giving each user a uuid per worker.
+    if omr_config_data.get('gre_tunnels', True):
+        try:
+            LOG.debug("Add GRE tunnels")
+            with _omr_config_lock(exclusive=True):
+                add_gre_tunnels()
+        except Exception:
+            LOG.exception("GRE tunnels setup at startup failed")
+    try:
+        _nft_resync_all()
+    except Exception:
+        LOG.exception("firewall resync at startup failed")
 
 def log_startup_environment():
     """One journal line per service start identifying what we run on.

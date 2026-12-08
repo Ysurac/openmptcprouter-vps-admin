@@ -608,3 +608,19 @@ class TestVxlanUser:
         assert body["vxlan"]["vni"] == 42
         assert body["vxlan"]["mode"] == "l2"
         write_conf.assert_called_once_with("openmptcprouter", 0)
+
+
+class TestWireguardListenPorts:
+    def test_amneziawg_port_reserved_too(self):
+        # wg-awg0.conf is not under /etc/wireguard: with wg-awg0 down, a
+        # /vxlan took its port and AmneziaWG could not come up again
+        env = _FileEnv({
+            "/etc/wireguard/wg0.conf": "[Interface]\nListenPort = 65311\n",
+            "/etc/amnezia/amneziawg/wg-awg0.conf": "[Interface]\nListenPort = 65313\nJc = 4\n",
+        })
+        with (
+            patch("glob.glob", side_effect=lambda pattern: [p for p in env.files
+                                                            if p.startswith(pattern.rsplit("/", 1)[0] + "/")]),
+            patch("builtins.open", side_effect=env),
+        ):
+            assert sorted(omr_admin._wireguard_listen_ports()) == [(65311, 65311), (65313, 65313)]
