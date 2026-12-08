@@ -1,3 +1,32 @@
+omr-vps-admin (0.19+20261208) unstable; urgency=medium
+
+  * /amneziawg: AmneziaWG (WireGuard with junk packets and other headers, for networks where DPI blocks WireGuard) on its own server interface wg-awg0 (10.255.245.0/24, /etc/amnezia/amneziawg/wg-awg0.conf), its peers kept per user as /wireguard's (amneziawg_peers). /config gives its key, address, port and obfuscation settings (Jc, Jmin, Jmax, S1-S4, H1-H4, I1-I5), empty when it isn't installed. Its port is opened as the main router's, its obfuscation settings kept in [Interface] at each rewrite
+  * /wireguard and /amneziawg take a preshared key per peer (psk, written as PresharedKey): X25519 alone gives a recorded session to a future quantum computer. /config tells a router the server takes one (psk: true). A peer without one is stored as before
+  * A user removed, disabled or enabled, or the suspension of disabled users, rewrites AmneziaWG's peers as WireGuard's. A /vpnips or remote IP held by a router's AmneziaWG peer is taken as one held by its WireGuard peer
+  * omr_metrics: with PyTorch, a forecast is the weighted linear trend, damped past the last sample (its slope halved at each half-life of horizon), plus an MLP correction fitted on what the trend misses and fading with the horizon. The former MLP, fitted on the values themselves, missed by 2 to 10 times the linear regression's error past 5 min; this one beats it at every horizon (~40% an hour ahead)
+  * omr_metrics: the MLP starts from a fixed seed (the same history always gives the same forecast and ETA) and is trained with LBFGS (20 iterations, ~4x less CPU than the 100 Adam steps). torch runs on one thread: its tiny tensors cost more spread over every core, and the workers fought for them
+  * omr_metrics: the ETAs follow the damped trend when the forecast is torch's. The straight line's said a link severe in 26 min while the same answer predicted moderate an hour ahead
+  * /vpnips: a router address stored by a disabled or suspended user, or in MQVPN's subnet by a user with no MQVPN session while the caller has one, is stale and taken over. mqvpn gave that dynamic address to another router: its /vpnips refused for good (none of its port forwards), the holder's DNATs going to it
+  * /vpnips: with mqvpn 0.21.0 or later (vpn_ip in get_status), an address in MQVPN's subnet belongs to the router whose session has it: taken over from whoever stored it, refused to any other router. Two live routers that swapped their dynamic addresses at an mqvpn restart refused each other's for good, their DNATs crossed, and a router with a session could take an address of a router between two sessions. Before 0.21.0, as above
+  * /wireguard and /amneziawg: another router's address in a new peer's net (posted by /vpnips before the peer was) is dropped, its DNATs no longer going to this router, whose own /vpnips was refused
+  * omr_metrics: /metrics/quality/forecast runs two at a time per worker as /metrics/history (429 past it), and reads 10000 rows at most over all interfaces (32 x 1000 before, a few at once could OOM a small VPS). /metrics/decision?predict=true reads a day back at most (10 days at horizon=86400, for 50 points)
+  * /remove_user: a service that still has the user (shadowsocks-go, the OpenVPN CRL, MQVPN, SoftEther VPN) is answered (result partial, which ones). Their failures were dropped: answered done, the removed router kept its uPSK, certificate or key, and no second /remove_user could find the user. A shadowsocks-go user no user has any more is removed from it at each start
+  * /token and /login_basic: a config that can't be read (a typo in a hand edit) is answered 503, not as a wrong password. Every router logging in with its right password was a failure for fail2ban, all of them banned for longer than the fix took
+  * /vxlan: AmneziaWG's port is reserved as WireGuard's (its config is under /etc/amnezia/amneziawg). With wg-awg0 down, a router's VXLAN took it and AmneziaWG could not come up again for any router
+  * The startup work (6in4 check, suspension of disabled users, GRE tunnels, nft resync) runs once per worker, from the lifespan. At import, uvicorn's spawned workers ran it twice each and the main process once: 5 times with 2 workers, under the exclusive lock, calling ss-go, SoftEther and MQVPN
+  * MQVPN's server.json read through one helper (and its listen port through another) instead of 18 copies of the same open and parse
+  * omr_bgp: a config BIRD or nft refused is tried again every 5 min, a changed one at once. Every 10 s round rewrote it, reloaded the nft table and logged a warning (8640 a day with BIRD stopped)
+  * omr_metrics: an ETA starts from the trend line at the last sample, as the forecast does. After a spike it said high in 157 s while the forecast 300 s ahead was moderate
+  * omr_metrics: /metrics/quality/forecast no longer shares the history slots: two 30-day reports answered every forecast 429. Its rows are capped and its torch work bounded anyway
+  * omr_metrics: without InfluxDB, one JSON file per user (/etc/openmptcprouter-vps-admin/omr-metrics/). Each POST rewrote and fsynced every router's snapshot, and each decision poll parsed them all. The former omr-metrics.json is removed at start, each router's snapshot back at its next POST
+  * omr_metrics: _predict_congestion, which duplicated _forecast_metric, and the unused _safe_float and PREDICTABLE_FIELDS removed
+  * docs/omr-decision-engine.md: the EMA file, the per-metric half-lives, Adam with a KL divergence, no InfluxDB fallback at runtime, the example ETAs and the JSON storage
+  * install_omr-ai.sh: a saved admin token InfluxDB refuses (its data wiped) is bootstrapped again. The database step died on its 401, and RESET_DATA did not help
+  * docker-compose.yml: the torch-init services removed: omr_metrics makes and saves the model at first use
+  * Add tests for the above (test/test_api.py, test/test_hardening.py, test/test_isolation.py, test/test_metrics.py, test/test_bgp.py, test/test_install_omr_ai.py, test/test_nft.py, test/test_sync_ss_go_users.py, test/test_vxlan.py)
+
+ -- OpenMPTCProuter <contact@openmptcprouter.com>  Tue, 08 Dec 2026 00:00:00 +0100
+
 omr-vps-admin (0.19+20261125) unstable; urgency=medium
 
   * nftables: the 6in4 tunnel (6in4-user*, omr-6in4-user* before VPS 0.1102) is a VPN interface again. What came in through it was taken as from the internet: an IPv6 redirect (the bulk one too) DNATed the router's own IPv6 traffic, a VXLAN port reached that way was dropped, and client2client left it out
