@@ -50,6 +50,7 @@
 import asyncio
 import contextlib
 import fcntl
+import functools
 import ipaddress
 import json
 import logging
@@ -64,6 +65,17 @@ from fastapi import APIRouter, Depends
 from pydantic import BaseModel, Field
 
 LOG = logging.getLogger('uvicorn.error')
+
+# asyncio.to_thread() is Python 3.9+; the installer still runs omr-admin on
+# Python 3.8 (Ubuntu 20.04 kept on its own release), where the sync loop below
+# would otherwise die at once with AttributeError. run_in_executor offloads to
+# the same default thread pool.
+if hasattr(asyncio, "to_thread"):
+    _to_thread = asyncio.to_thread
+else:
+    async def _to_thread(func, *args, **kwargs):
+        loop = asyncio.get_event_loop()
+        return await loop.run_in_executor(None, functools.partial(func, *args, **kwargs))
 
 BGP_FILE = '/etc/openmptcprouter-vps-admin/omr-bgp.json'
 BIRD_CONF = '/etc/bird/bird.conf'
@@ -316,7 +328,7 @@ def sync_once():
 async def _loop():
     while True:
         try:
-            await asyncio.to_thread(sync_once)
+            await _to_thread(sync_once)
         except Exception:  # pylint: disable=broad-except
             LOG.exception("omr_bgp: sync failed")
         await asyncio.sleep(BGP_INTERVAL)

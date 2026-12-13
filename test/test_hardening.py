@@ -773,6 +773,27 @@ class TestCookieAuth:
             "/status", {"referer": "https://vps:65500/docs", "host": "vps:65500"}))
 
 
+class TestToThreadCompat:
+    """asyncio.to_thread() is Python 3.9+; omr-admin keeps a run_in_executor
+    fallback so the Python 3.8 install path (Ubuntu 20.04 kept on its own
+    release) does not raise AttributeError in /speedtest or the BGP loop."""
+
+    @pytest.mark.parametrize("module", ["omr_admin", "omr_bgp"])
+    def test_offloads_to_a_worker_thread_and_returns_the_value(self, module):
+        import importlib
+        import threading
+        to_thread = importlib.import_module(module)._to_thread
+
+        async def drive():
+            caller = threading.get_ident()
+            value, worker = await to_thread(lambda a, b: (a + b, threading.get_ident()), 2, 3)
+            return value, worker, caller
+
+        value, worker, caller = asyncio.run(drive())
+        assert value == 5
+        assert worker != caller
+
+
 class TestMptcpPeer:
     def test_ss_address_matched_exactly(self):
         output = b"ESTAB 0 0 [::ffff:51.15.1.1]:65500 [::ffff:11.2.3.45]:40000\n"
