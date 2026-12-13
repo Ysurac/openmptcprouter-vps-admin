@@ -13,6 +13,7 @@ import os
 from unittest.mock import MagicMock, patch
 
 import pytest
+from fastapi import Request
 
 from conftest import (_REAL_OPEN, MOCK_CONFIG, _ASGITestClient,  # noqa: F401
                       _mock_open, app, omr_admin)
@@ -882,8 +883,14 @@ class TestWan:
 
 
 class TestCookieAuth:
-    def _request(self, path, headers):
-        return MagicMock(url=MagicMock(path=path), headers=headers)
+    @staticmethod
+    def _request(path, headers):
+        headers = {"host": "vps:65500", **headers}
+        return Request({
+            "type": "http", "method": "GET", "scheme": "https", "server": ("vps", 65500),
+            "path": path, "raw_path": path.encode(), "query_string": b"", "root_path": "",
+            "headers": [(k.encode("latin-1"), v.encode("latin-1")) for k, v in headers.items()],
+        })
 
     def test_cross_site_refused(self):
         assert not omr_admin._cookie_auth_allowed(self._request("/update", {"sec-fetch-site": "cross-site"}))
@@ -897,6 +904,12 @@ class TestCookieAuth:
         assert omr_admin._cookie_auth_allowed(self._request("/status", {"sec-fetch-site": "same-origin"}))
         assert omr_admin._cookie_auth_allowed(self._request(
             "/status", {"referer": "https://vps:65500/docs", "host": "vps:65500"}))
+
+    def test_host_header_naming_the_docs_refused(self):
+        """Starlette before 1.0.1 (CVE-2026-48710) builds request.url from the
+        Host header: with this one, the URL path of /update was /docs."""
+        assert not omr_admin._cookie_auth_allowed(self._request(
+            "/update", {"sec-fetch-site": "cross-site", "host": "vps:65500/docs#"}))
 
 
 class TestMptcpPeer:
