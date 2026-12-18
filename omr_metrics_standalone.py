@@ -60,8 +60,9 @@ async def get_current_user(
     if _NOAUTH:
         return _THE_USER
     ok = (
-        secrets.compare_digest(credentials.username, _USER)
-        and secrets.compare_digest(credentials.password, _PASS)
+        # bytes: compare_digest raised TypeError on non-ASCII str, a 500
+        secrets.compare_digest(credentials.username.encode(), _USER.encode())
+        and secrets.compare_digest(credentials.password.encode(), _PASS.encode())
     )
     if not ok:
         raise HTTPException(

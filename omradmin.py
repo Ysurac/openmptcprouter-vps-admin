@@ -394,13 +394,16 @@ def delete_oldest_files(path, keep = 10, match=None):
     if match is not None:
         files = [fname for fname in files if match(os.path.basename(fname))]
     fileData = {}
+    # Another request rotating the same files at once: a 500
     for fname in files:
-        fileData[fname] = os.stat(fname).st_mtime
+        with contextlib.suppress(FileNotFoundError):
+            fileData[fname] = os.stat(fname).st_mtime
     sorted_files = sorted(fileData.items(), key = itemgetter(1))
     if len(sorted_files) > keep:
         delete = len(sorted_files) - keep
         for x in range(0, delete):
-            os.remove(sorted_files[x][0])
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(sorted_files[x][0])
 
 def backup_config():
     # Not to the second: the writes of one /add_user, within a second,
@@ -2439,6 +2442,8 @@ def remove_mqvpn(username):
             # its per-path policy too: a re-added name got it back
             if 'path_policy' in mqvpn_config:
                 mqvpn_config['path_policy'] = [e for e in mqvpn_config['path_policy'] if e.get('user') != username]
+            if 'user_routes' in mqvpn_config:
+                mqvpn_config['user_routes'] = [e for e in mqvpn_config['user_routes'] if e.get('user') != username]
             _atomic_write_json(MQVPN_SERVER_FILE, mqvpn_config, indent=2)
     except Exception as e:
         LOG.debug("MQVPN remove user json error (" + str(e) + ")")
@@ -3850,6 +3855,22 @@ def _server_wide_refusal(route):
             'reason': 'Server-wide setting, only the administrator or the main router can change it',
             'route': route}
 
+def _target_user(current_user, username, route):
+    """(the user a request is about, None), or (None, the answer refusing
+    it): *username* when the administrator gives one, the caller without.
+    What the caller may do is checked on *current_user* (a ro router's ports
+    are the administrator's to open), what the user may have on this one (its
+    ports against the other users', its userid)."""
+    if username is None or username == current_user.username:
+        return current_user, None
+    if current_user.permissions != 'admin':
+        # Not ignored: the caller's own ports changed instead, answered done
+        return None, {'result': 'permission', 'reason': 'Need admin user', 'route': route}
+    udata = (read_omr_config().get('users') or [{}])[0].get(username)
+    if not isinstance(udata, dict):
+        return None, {'result': 'error', 'reason': 'User doesnt exist', 'route': route}
+    return User(**{**udata, 'username': username}), None
+
 def inactive_user_exception():
     return HTTPException(status_code=400, detail="Inactive user")
 
@@ -4195,7 +4216,8 @@ async def _lifespan(app):
     # into the same failure. The API is how what broke it gets fixed.
     for step in (_startup_sync, load_mptcp_bpf_schedulers, normalize_persisted_mptcp_path_manager, sync_ss_go_users,
                  resume_proxy_restarts, proxy_isolate_reverse_tunnels, _tighten_tunnel_keys,
-                 _tighten_router_backups, mqvpn_reorder_enabled_bool, mqvpn_auto_fixed_ips):
+                 _tighten_router_backups, mqvpn_reorder_enabled_bool, mqvpn_auto_fixed_ips,
+                 mqvpn_routed_resync):
         try:
             step()
         except Exception:
@@ -5122,6 +5144,7 @@ def config(userid: Optional[int] = Query(None), username: Optional[str] = Query(
         mqvpn_user_entry = next((u for u in mqvpn_users if u.get('name') == username), None)
         mqvpn_key = mqvpn_user_entry.get('key', '') if mqvpn_user_entry else ''
         mqvpn_fixed_ip = mqvpn_user_entry.get('fixed_ip', '') if mqvpn_user_entry else ''
+        mqvpn_routed = bool(omr_config_data['users'][0].get(username, {}).get('mqvpn_routed'))
         mqvpn_scheduler = mqvpn_cfg.get('scheduler', 'wlb')
         mqvpn_listen = mqvpn_cfg.get('listen', '0.0.0.0:443')
         mqvpn_port = mqvpn_listen.split(':')[-1] if ':' in mqvpn_listen else '443'
@@ -5156,6 +5179,7 @@ def config(userid: Optional[int] = Query(None), username: Optional[str] = Query(
     else:
         mqvpn_key = ''
         mqvpn_fixed_ip = ''
+        mqvpn_routed = False
         mqvpn_scheduler = ''
         mqvpn_port = ''
         mqvpn_fec_enable = False
@@ -5429,7 +5453,7 @@ def config(userid: Optional[int] = Query(None), username: Optional[str] = Query(
 
     shorewall_redirect = "enable" if omr_config_data.get('bulk_redirect_v4') else "disable"
     LOG.debug('Get config: done')
-    return {'vps': {'kernel': vps_kernel, 'machine': vps_machine, 'omr_version': vps_omr_version, 'loadavg': vps_loadavg, 'uptime': vps_uptime, 'aes': vps_aes}, 'lan': {'ips': lanips}, 'shadowsocks': {'traffic': ss_traffic, 'key': shadowsocks_key, 'port': shadowsocks_port, 'method': shadowsocks_method, 'fast_open': shadowsocks_fast_open, 'reuse_port': shadowsocks_reuse_port, 'no_delay': shadowsocks_no_delay, 'mptcp': shadowsocks_mptcp, 'ebpf': shadowsocks_ebpf, 'obfs': shadowsocks_obfs, 'obfs_plugin': shadowsocks_obfs_plugin, 'obfs_type': shadowsocks_obfs_type}, 'glorytun': {'key': glorytun_key, 'udp': {'host_ip': glorytun_udp_host_ip, 'client_ip': glorytun_udp_client_ip}, 'tcp': {'host_ip': glorytun_tcp_host_ip, 'client_ip': glorytun_tcp_client_ip}, 'port': glorytun_port, 'chacha': glorytun_chacha}, 'dsvpn': {'key': dsvpn_key, 'host_ip': dsvpn_host_ip, 'client_ip': dsvpn_client_ip, 'port': dsvpn_port}, 'openvpn': {'key': openvpn_key, 'client_key': openvpn_client_key, 'client_crt': openvpn_client_crt, 'client_ca': openvpn_client_ca, 'host_ip': openvpn_host_ip, 'client_ip': openvpn_client_ip, 'port': openvpn_port, 'cipher': openvpn_cipher},'wireguard': {'key': wireguard_key, 'host_ip': wireguard_host_ip, 'port': wireguard_port, 'psk': True, 'client_key': wireguard_client_key, 'client_ip': wireguard_client_ip, 'client_port': wireguard_client_port}, 'amneziawg': amneziawg, 'mlvpn': {'key': mlvpn_key, 'host_ip': mlvpn_host_ip, 'client_ip': mlvpn_client_ip,'timeout': mlvpn_timeout,'reorder_buffer_size': mlvpn_reorder_buffer_size,'loss_tolerence': mlvpn_loss_tolerence,'cleartext_data': mlvpn_cleartext_data}, 'mqvpn': {'key': mqvpn_key, 'host_ip': mqvpn_host_ip, 'client_ip': mqvpn_client_ip, 'fixed_ip': mqvpn_fixed_ip, 'port': mqvpn_port, 'scheduler': mqvpn_scheduler, 'fec_enable': mqvpn_fec_enable, 'fec_scheme': mqvpn_fec_scheme, 'reinjection_control': mqvpn_reinjection_control, 'reinjection_mode': mqvpn_reinjection_mode, 'cc': mqvpn_cc, 'path_mtu': mqvpn_path_mtu, 'pmtud': mqvpn_pmtud, 'tun_offload': mqvpn_tun_offload, 'tun_gro': mqvpn_tun_gro, 'reorder': mqvpn_reorder, 'reorder_rules': mqvpn_reorder_rules, 'pinned_pubkey': mqvpn_pinned_pubkey}, 'shorewall': {'redirect_ports': shorewall_redirect}, 'mptcp': {'enabled': mptcp_enabled, 'checksum': mptcp_checksum, 'path_manager': mptcp_path_manager, 'scheduler': mptcp_scheduler, 'syn_retries': mptcp_syn_retries, 'version': mptcp_version, 'close_timeout': mptcp_close_timeout, 'pm_type': mptcp_pm_type, 'stale_loss_cnt': mptcp_stale_loss_cnt, 'syn_retrans_before_tcp_fallback': mptcp_syn_retrans_before_tcp_fallback, 'bbr_loss_thresh': read_proc(_BBR_LOSS_THRESH)}, 'network': {'congestion_control': congestion_control, 'ipv6_network': ipv6_network, 'ipv6': ipv6_addr, 'ipv4': ipv4_addr, 'domain': vps_domain, 'internet': internet}, 'vpn': {'available': available_vpn, 'current': vpn, 'remoteip': vpn_remote_ip, 'localip': vpn_local_ip, 'rx': vpn_traffic_rx, 'tx': vpn_traffic_tx}, 'iperf': {'user': 'openmptcprouter', 'password': 'openmptcprouter', 'key': iperf3_key}, 'pihole': {'state': pihole}, 'user': {'name': username, 'permission': user_permissions}, 'ip6in4': {'localip': localip6, 'remoteip': remoteip6, 'ula': ula}, 'vxlan': get_vxlan_config(username, userid, omr_config_data), 'client2client': {'enabled': client2client, 'lanips': alllanips}, 'gre_tunnel': {'enabled': gre_tunnel, 'config': gre_tunnel_conf}, 'v2ray': {'enabled': v2ray, 'config': v2ray_conf, 'tx': v2ray_tx, 'rx': v2ray_rx},'xray': {'enabled': xray, 'config': xray_conf, 'tx': xray_tx, 'rx': xray_rx},'shadowsocks_go': {'enabled': shadowsocks_go, 'config': shadowsocks_go_conf,'tx': ss_go_tx, 'rx': ss_go_rx}, 'proxy': {'available': available_proxy, 'current': proxy}, 'softethervpn': {'enabled': softether, 'port': softether_port, 'password': softether_password, 'cipher': softether_cipher, 'host_ip': softether_host_ip, 'client_ip': softether_client_ip},'localvpn': localvpn}
+    return {'vps': {'kernel': vps_kernel, 'machine': vps_machine, 'omr_version': vps_omr_version, 'loadavg': vps_loadavg, 'uptime': vps_uptime, 'aes': vps_aes}, 'lan': {'ips': lanips}, 'shadowsocks': {'traffic': ss_traffic, 'key': shadowsocks_key, 'port': shadowsocks_port, 'method': shadowsocks_method, 'fast_open': shadowsocks_fast_open, 'reuse_port': shadowsocks_reuse_port, 'no_delay': shadowsocks_no_delay, 'mptcp': shadowsocks_mptcp, 'ebpf': shadowsocks_ebpf, 'obfs': shadowsocks_obfs, 'obfs_plugin': shadowsocks_obfs_plugin, 'obfs_type': shadowsocks_obfs_type}, 'glorytun': {'key': glorytun_key, 'udp': {'host_ip': glorytun_udp_host_ip, 'client_ip': glorytun_udp_client_ip}, 'tcp': {'host_ip': glorytun_tcp_host_ip, 'client_ip': glorytun_tcp_client_ip}, 'port': glorytun_port, 'chacha': glorytun_chacha}, 'dsvpn': {'key': dsvpn_key, 'host_ip': dsvpn_host_ip, 'client_ip': dsvpn_client_ip, 'port': dsvpn_port}, 'openvpn': {'key': openvpn_key, 'client_key': openvpn_client_key, 'client_crt': openvpn_client_crt, 'client_ca': openvpn_client_ca, 'host_ip': openvpn_host_ip, 'client_ip': openvpn_client_ip, 'port': openvpn_port, 'cipher': openvpn_cipher},'wireguard': {'key': wireguard_key, 'host_ip': wireguard_host_ip, 'port': wireguard_port, 'psk': True, 'client_key': wireguard_client_key, 'client_ip': wireguard_client_ip, 'client_port': wireguard_client_port}, 'amneziawg': amneziawg, 'mlvpn': {'key': mlvpn_key, 'host_ip': mlvpn_host_ip, 'client_ip': mlvpn_client_ip,'timeout': mlvpn_timeout,'reorder_buffer_size': mlvpn_reorder_buffer_size,'loss_tolerence': mlvpn_loss_tolerence,'cleartext_data': mlvpn_cleartext_data}, 'mqvpn': {'key': mqvpn_key, 'host_ip': mqvpn_host_ip, 'client_ip': mqvpn_client_ip, 'fixed_ip': mqvpn_fixed_ip, 'routed': mqvpn_routed, 'port': mqvpn_port, 'scheduler': mqvpn_scheduler, 'fec_enable': mqvpn_fec_enable, 'fec_scheme': mqvpn_fec_scheme, 'reinjection_control': mqvpn_reinjection_control, 'reinjection_mode': mqvpn_reinjection_mode, 'cc': mqvpn_cc, 'path_mtu': mqvpn_path_mtu, 'pmtud': mqvpn_pmtud, 'tun_offload': mqvpn_tun_offload, 'tun_gro': mqvpn_tun_gro, 'reorder': mqvpn_reorder, 'reorder_rules': mqvpn_reorder_rules, 'pinned_pubkey': mqvpn_pinned_pubkey}, 'shorewall': {'redirect_ports': shorewall_redirect}, 'mptcp': {'enabled': mptcp_enabled, 'checksum': mptcp_checksum, 'path_manager': mptcp_path_manager, 'scheduler': mptcp_scheduler, 'syn_retries': mptcp_syn_retries, 'version': mptcp_version, 'close_timeout': mptcp_close_timeout, 'pm_type': mptcp_pm_type, 'stale_loss_cnt': mptcp_stale_loss_cnt, 'syn_retrans_before_tcp_fallback': mptcp_syn_retrans_before_tcp_fallback, 'bbr_loss_thresh': read_proc(_BBR_LOSS_THRESH)}, 'network': {'congestion_control': congestion_control, 'ipv6_network': ipv6_network, 'ipv6': ipv6_addr, 'ipv4': ipv4_addr, 'domain': vps_domain, 'internet': internet}, 'vpn': {'available': available_vpn, 'current': vpn, 'remoteip': vpn_remote_ip, 'localip': vpn_local_ip, 'rx': vpn_traffic_rx, 'tx': vpn_traffic_tx}, 'iperf': {'user': 'openmptcprouter', 'password': 'openmptcprouter', 'key': iperf3_key}, 'pihole': {'state': pihole}, 'user': {'name': username, 'permission': user_permissions}, 'ip6in4': {'localip': localip6, 'remoteip': remoteip6, 'ula': ula}, 'vxlan': get_vxlan_config(username, userid, omr_config_data), 'client2client': {'enabled': client2client, 'lanips': alllanips}, 'gre_tunnel': {'enabled': gre_tunnel, 'config': gre_tunnel_conf}, 'v2ray': {'enabled': v2ray, 'config': v2ray_conf, 'tx': v2ray_tx, 'rx': v2ray_rx},'xray': {'enabled': xray, 'config': xray_conf, 'tx': xray_tx, 'rx': xray_rx},'shadowsocks_go': {'enabled': shadowsocks_go, 'config': shadowsocks_go_conf,'tx': ss_go_tx, 'rx': ss_go_rx}, 'proxy': {'available': available_proxy, 'current': proxy}, 'softethervpn': {'enabled': softether, 'port': softether_port, 'password': softether_password, 'cipher': softether_cipher, 'host_ip': softether_host_ip, 'client_ip': softether_client_ip},'localvpn': localvpn}
 
 # Set shadowsocks config
 class OBFSPLUGIN(str, Enum):
@@ -5859,6 +5883,7 @@ def shorewall(*, params: ShorewallAllparams, current_user: User = Depends(get_cu
 class FirewallListparams(BaseModel):
     name: str
     ipproto: IPPROTO = Query("ipv4", title="Protocol IP to list")
+    username: Optional[str] = Query(None, pattern=USERNAME_PATTERN, title="Admin only: the user to list the rules of")
 
 ShorewallListparams = FirewallListparams  # deprecated alias, kept for compatibility
 
@@ -5906,22 +5931,25 @@ def _firewall_list(params, current_user, route):
     name = params.name
     if name is None:
         return {'result': 'error', 'reason': 'Invalid parameters', 'route': route}
+    user, error = _target_user(current_user, params.username, route)
+    if error:
+        return error
     # `name` here is historically the verb ("open" or "redirect"), not a
     # service name -- matches shorewall_add_port's fwtype ('ACCEPT'/'DNAT').
     families = _fw_families(params.ipproto)
     config_data = read_omr_config()
-    entries = config_data.get('users', [{}])[0].get(current_user.username, {}).get('fw_ports', []) if config_data else []
+    entries = config_data.get('users', [{}])[0].get(user.username, {}).get('fw_ports', []) if config_data else []
     # Same selection the Shorewall-era implementation did on the rules file:
     # keep every line carrying "# OMR <user> <name>", where <name> is the
     # verb + name prefix the router asks for ("redirect router", "open
     # router"), so installer-opened services with other names never end up
     # in the router's "close what I don't know" pass.
-    needle = f'# OMR {current_user.username} {name}'
+    needle = f'# OMR {user.username} {name}'
     fwlist = []
     for entry in entries:
         if entry.get('family', 4) not in families:
             continue
-        line = _legacy_fw_line(current_user.username, entry)
+        line = _legacy_fw_line(user.username, entry)
         # ipproto='any' walks both families and the legacy line layout has
         # no family column, so a port opened for both renders twice: keep
         # the list as the router expects it, one line per rule it knows.
@@ -5937,6 +5965,26 @@ def firewall_list(*, params: FirewallListparams, current_user: User = Depends(ge
 def shorewall_list(*, params: ShorewallListparams, current_user: User = Depends(get_current_user)):
     return _firewall_list(params, current_user, 'shorewalllist')
 
+@app.get('/firewall_rules', summary="Admin: list every user's port redirections and open ports")
+def firewall_rules(current_user: User = Depends(get_current_user)):
+    if not current_user.permissions == "admin":
+        return {'result': 'permission', 'reason': 'Need admin user', 'route': 'firewall_rules'}
+    data = read_omr_config()
+    if not data or 'users' not in data:
+        return {'result': 'error', 'reason': 'Config file not readable', 'route': 'firewall_rules'}
+    # Each as /firewallclose takes it back: /firewalllist's lines have no
+    # family, and a name or a comment in them can look like the rest.
+    users = {}
+    # The administrator's too: the service ports /openvpn, /mqvpn... open
+    # for it (_fw_open_service_port)
+    for username, udata in data['users'][0].items():
+        users[username] = [{'name': entry.get('name', ''), 'port': str(entry.get('port', '')), 'proto': entry.get('proto', 'tcp'),
+                            'fwtype': entry.get('fwtype', 'ACCEPT'), 'ipproto': 'ipv6' if entry.get('family', 4) == 6 else 'ipv4',
+                            'source_dip': entry.get('source_dip') or '', 'source_ip': entry.get('dest_ip') or '',
+                            'comment': (entry.get('comment') or '').removeprefix(' --- ')}
+                           for entry in udata.get('fw_ports') or []]
+    return {'result': 'done', 'users': users}
+
 class Firewallparams(BaseModel):
     name: str
     port: str
@@ -5946,6 +5994,7 @@ class Firewallparams(BaseModel):
     source_dip: str = ""
     source_ip: str = ""
     comment: str = ""
+    username: Optional[str] = Query(None, pattern=USERNAME_PATTERN, title="Admin only: the user to change the rules of")
 
 Shorewallparams = Firewallparams  # deprecated alias, kept for compatibility
 
@@ -6109,9 +6158,12 @@ def _port_redirected_by(omr_config_data, port, proto, last=None):
 def _firewall_open(params, current_user, route):
     if current_user.permissions == "ro":
         return {'result': 'permission', 'reason': 'Read only user', 'route': route}
+    user, error = _target_user(current_user, params.username, route)
+    if error:
+        return error
     # The checks against the other users' entries and the write together.
     with _omr_config_lock():
-        return _firewall_open_locked(params, current_user, route)
+        return _firewall_open_locked(params, user, route)
 
 def _firewall_open_locked(params, current_user, route):
     omr_config_data = read_omr_config()
@@ -6204,14 +6256,17 @@ def _firewall_close(params, current_user, route):
         comment = ' --- ' + comment
     if name is None:
         return {'result': 'error', 'reason': 'Invalid parameters', 'route': route}
-    #v2ray_del_port(current_user.username, str(port), proto, name)
+    user, error = _target_user(current_user, params.username, route)
+    if error:
+        return error
+    #v2ray_del_port(user.username, str(port), proto, name)
     families = _fw_families(params.ipproto)
     if 4 in families:
-        shorewall_del_port(current_user.username, str(port), proto, name, 'DNAT', source_dip, source_ip, comment)
-        shorewall_del_port(current_user.username, str(port), proto, name, 'ACCEPT', source_dip, source_ip, comment)
+        shorewall_del_port(user.username, str(port), proto, name, 'DNAT', source_dip, source_ip, comment)
+        shorewall_del_port(user.username, str(port), proto, name, 'ACCEPT', source_dip, source_ip, comment)
     if 6 in families:
-        shorewall6_del_port(current_user.username, str(port), proto, name, 'DNAT', source_dip, source_ip, comment)
-        shorewall6_del_port(current_user.username, str(port), proto, name, 'ACCEPT', source_dip, source_ip, comment)
+        shorewall6_del_port(user.username, str(port), proto, name, 'DNAT', source_dip, source_ip, comment)
+        shorewall6_del_port(user.username, str(port), proto, name, 'ACCEPT', source_dip, source_ip, comment)
     return {'result': 'done', 'reason': 'changes applied', 'route': route}
 
 @app.post('/firewallclose', summary="Remove a redirected port")
@@ -8164,6 +8219,98 @@ def _mqvpn_user_set_config_locked(params):
         _atomic_write_json(MQVPN_SERVER_FILE, mqvpn_cfg, indent=2)
     return {'result': 'done', 'reason': 'changes applied', 'route': 'mqvpn_user'}, changed
 
+# Routed MQVPN LAN: the router no longer masquerades its LAN into the
+# tunnel, mqvpn sends a LAN address to the session that last sent from it
+# (the master of an HA pair), omr-service routes the LAN to mqvpn0 and the
+# VPS masquerades it. Routers of one LAN (put in one lan_group by the
+# administrator) share it: the same network for each, anything else
+# overlapping is refused.
+def _lan_shared(users, username, other):
+    """True if the administrator put *username* and *other* in one lan_group
+    (an HA pair), the only users that may have the same LAN: two sites left
+    on the default LAN, or a router copying another's, got its traffic."""
+    group = (users.get(username) or {}).get('lan_group')
+    return bool(group) and group == (users.get(other) or {}).get('lan_group')
+
+def _mqvpn_routed_nets(users, username):
+    """The LANs of *username* routed through MQVPN, [] if it isn't routed."""
+    ucfg = users.get(username) or {}
+    if not ucfg.get('mqvpn_routed'):
+        return []
+    nets = []
+    for net in (_lan_network(lan) for lan in ucfg.get('lanips') or []):
+        if net and net not in nets:
+            nets.append(net)
+    return nets
+
+def _mqvpn_routed_conflict(users, username, nets):
+    """True if one of *nets* overlaps another routed user's LAN, unless it is
+    that same network and the two users share it (_lan_shared)."""
+    return any(mine.overlaps(net) and not (mine == net and _lan_shared(users, username, other))
+               for other in users if other != username
+               for net in _mqvpn_routed_nets(users, other) for mine in nets)
+
+def _mqvpn_sync_routes(username, nets):
+    """server.json's routes of *username* (mqvpn's next start) and the
+    running daemon's."""
+    if not os.path.isfile(MQVPN_SERVER_FILE):
+        return
+    with _omr_config_lock():
+        mqvpn_cfg = _mqvpn_server_cfg()
+        initial = copy.deepcopy(mqvpn_cfg)
+        routes = [r for r in mqvpn_cfg.get('user_routes', []) if isinstance(r, dict) and r.get('user') != username]
+        routes += [{'user': username, 'prefix': str(net)} for net in nets]
+        if routes:
+            mqvpn_cfg['user_routes'] = routes
+        else:
+            mqvpn_cfg.pop('user_routes', None)
+        if mqvpn_cfg != initial:
+            _atomic_write_json(MQVPN_SERVER_FILE, mqvpn_cfg, indent=2)
+    api_result = mqvpn_api({'cmd': 'set_user_routes', 'name': username, 'routes': [str(net) for net in nets]})
+    if not api_result.get('ok'):
+        # not an MQVPN user of the running daemon (yet): server.json has it
+        LOG.info("MQVPN control API set_user_routes failed for %s: %s",
+                 log_safe(username), log_safe(api_result.get('error', api_result)))
+
+class MQVPNRouted(BaseModel):
+    enabled: bool
+
+@app.post('/mqvpn_routed', summary="Route the current user's LAN through MQVPN, without NAT on the router")
+@_serialise_config_write
+def mqvpn_routed(*, params: MQVPNRouted, current_user: User = Depends(get_current_user)):
+    if current_user.permissions == "ro":
+        return {'result': 'permission', 'reason': 'Read only user', 'route': 'mqvpn_routed'}
+    if not os.path.isfile(MQVPN_SERVER_FILE):
+        return {'result': 'warning', 'reason': 'MQVPN is not installed', 'route': 'mqvpn_routed'}
+    users = read_omr_config().get('users', [{}])[0]
+    nets = []
+    if params.enabled:
+        nets = _mqvpn_routed_nets({current_user.username: dict(users.get(current_user.username) or {}, mqvpn_routed=True)},
+                                  current_user.username)
+        if not nets:
+            # Told routed, the router stopped its NAT with no route back
+            return {'result': 'error', 'reason': 'No routable LAN, set it with /lan first', 'route': 'mqvpn_routed'}
+        if _mqvpn_routed_conflict(users, current_user.username, nets):
+            return {'result': 'conflict', 'reason': 'LAN overlaps another routed MQVPN LAN', 'route': 'mqvpn_routed'}
+    # server.json first: one it can't parse left the flag saved, and a 500
+    _mqvpn_sync_routes(current_user.username, nets)
+    modif_config_user(current_user.username, {'mqvpn_routed': params.enabled})
+    return {'result': 'done', 'reason': 'changes applied', 'route': 'mqvpn_routed'}
+
+def mqvpn_routed_resync(username=None):
+    """server.json's user_routes and the running daemon's, from the users
+    routed through MQVPN (*username* only, when given). At startup: a VPS
+    update reinstalls server.json without them. At a resume: a suspension
+    removed them. Told routed, the router no longer NATs its LAN: it was
+    cut off until it posted /lan again."""
+    if not os.path.isfile(MQVPN_SERVER_FILE):
+        return
+    users = read_omr_config().get('users', [{}])[0]
+    for name in ([username] if username else list(users)):
+        udata = users.get(name) or {}
+        if udata.get('mqvpn_routed') and (username or not _user_access_cut(udata)):
+            _mqvpn_sync_routes(name, _mqvpn_routed_nets(users, name))
+
 # List MQVPN users. Three views that can legitimately differ:
 #   configured - present in /etc/mqvpn/server.json (what omr-admin writes)
 #   known      - accepted by the running daemon (control socket `list_users`);
@@ -9365,11 +9512,22 @@ def lan(*, lanconfig: Lanips, current_user: User = Depends(get_current_user)):
             if other == current_user.username:
                 continue
             other_nets = [_lan_network(lan) for lan in user_config.get('lanips', [])]
-            if any(net and mine.overlaps(net) for mine in user_lan_networks for net in other_nets):
+            # The same network as /mqvpn_routed: an HA pair's only
+            shared = _lan_shared(previous_config['users'][0], current_user.username, other)
+            if any(net and mine.overlaps(net) and not (shared and mine == net)
+                   for mine in user_lan_networks for net in other_nets):
                 return {'result': 'conflict', 'reason': 'LAN already used by another user', 'route': 'lan'}
+
+    users = previous_config.get('users', [{}])[0]
+    routed_user = dict(users.get(current_user.username) or {}, lanips=lanips)
+    routed_nets = _mqvpn_routed_nets(dict(users, **{current_user.username: routed_user}), current_user.username)
+    if _mqvpn_routed_conflict(users, current_user.username, routed_nets):
+        return {'result': 'conflict', 'reason': 'LAN overlaps another routed MQVPN LAN', 'route': 'lan'}
 
     LOG.debug("modif_config_user for lanip")
     modif_config_user(current_user.username, {'lanips': lanips})
+    if routed_user.get('mqvpn_routed'):
+        _mqvpn_sync_routes(current_user.username, routed_nets)
     omr_config_data = read_omr_config()
     client2client = False
     if 'client2client' in omr_config_data:
@@ -10049,6 +10207,7 @@ def update(current_user: User = Depends(get_current_user)):
 class Backupfile(BaseModel):
     data: str = Query(..., title="OpenMPTCProuter backup file in tar.gz encoded in base64")
     sha256sum: Optional[str] = Query(None, title="SHA-256 of the decoded backup file, hex")
+    username: Optional[str] = Query(None, pattern=USERNAME_PATTERN, title="Admin only: the user the backup is of")
 
 def _backup_name_re(username):
     """The names of the backup files of *username*: <username>-backup.tar.gz
@@ -10068,6 +10227,9 @@ def _is_own_backup(name, username):
 def backuppost(*, backupfile: Backupfile, current_user: User = Depends(get_current_user)):
     if current_user.permissions == "ro":
         return {'result': 'permission', 'reason': 'Read only user', 'route': 'backuppost'}
+    user, error = _target_user(current_user, backupfile.username, 'backuppost')
+    if error:
+        return error
     backup_file = backupfile.data
     if not backup_file:
         return {'result': 'error', 'reason': 'Invalid parameters', 'route': 'backuppost'}
@@ -10085,9 +10247,9 @@ def backuppost(*, backupfile: Backupfile, current_user: User = Depends(get_curre
         return {'result': 'error', 'reason': 'Backup checksum mismatch', 'route': 'backuppost'}
     backup_dir = BACKUP_DIR
     try:
-        backup_path = safe_path_join(backup_dir, current_user.username + '-backup.tar.gz')
-        backup_path_dated = safe_path_join(backup_dir, current_user.username + '-' + str(int(time.time())) + '-backup.tar.gz')
-        backup_glob = safe_path_join(backup_dir, glob.escape(current_user.username) + '-*-backup.tar.gz')
+        backup_path = safe_path_join(backup_dir, user.username + '-backup.tar.gz')
+        backup_path_dated = safe_path_join(backup_dir, user.username + '-' + str(int(time.time())) + '-backup.tar.gz')
+        backup_glob = safe_path_join(backup_dir, glob.escape(user.username) + '-*-backup.tar.gz')
     except ValueError:
         return {'result': 'error', 'reason': 'Invalid username', 'route': 'backuppost'}
     # One private (0600) temporary file, linked under a dated name no other
@@ -10100,34 +10262,44 @@ def backuppost(*, backupfile: Backupfile, current_user: User = Depends(get_curre
             f.write(decoded)
             f.flush()
             os.fsync(f.fileno())
-        stamp = int(time.time())
-        while True:
-            try:
-                os.link(tmp, backup_path_dated)
-                break
-            except FileExistsError:
-                stamp += 1
-                backup_path_dated = safe_path_join(backup_dir, current_user.username + '-' + str(stamp) + '-backup.tar.gz')
-        os.replace(tmp, backup_path)
-        tmp = None
+        # Under the lock /remove_user deletes the backups with: one posted
+        # meanwhile was kept, and given to the next user of that name
+        with _omr_config_lock():
+            if user.username not in (read_omr_config().get('users') or [{}])[0]:
+                return {'result': 'error', 'reason': 'User doesnt exist', 'route': 'backuppost'}
+            stamp = int(time.time())
+            while True:
+                try:
+                    os.link(tmp, backup_path_dated)
+                    break
+                except FileExistsError:
+                    stamp += 1
+                    backup_path_dated = safe_path_join(backup_dir, user.username + '-' + str(stamp) + '-backup.tar.gz')
+            os.replace(tmp, backup_path)
+            tmp = None
+            dated = re.compile(re.escape(user.username) + r'-\d+-backup\.tar\.gz')
+            delete_oldest_files(backup_glob, match=lambda name: dated.fullmatch(name) and _is_own_backup(name, user.username))
     finally:
         if tmp is not None:
             with contextlib.suppress(OSError):
                 os.unlink(tmp)
-    dated = re.compile(re.escape(current_user.username) + r'-\d+-backup\.tar\.gz')
-    delete_oldest_files(backup_glob, match=lambda name: dated.fullmatch(name) and _is_own_backup(name, current_user.username))
     return {'result': 'done', 'route': 'backuppost'}
 
-@app.get('/backupget', summary="Get current user router backup file")
-def send_backup(filename: Optional[str] = Query(None), current_user: User = Depends(get_current_user)):
+@app.get('/backupget', summary="Get current user router backup file, or the one of username for the administrator")
+def send_backup(filename: Optional[str] = Query(None),
+                username: Optional[str] = Query(None, pattern=USERNAME_PATTERN, title="Admin only: the user to read the backups of"),
+                current_user: User = Depends(get_current_user)):
+    user, error = _target_user(current_user, username, 'backupget')
+    if error:
+        return error
     backup_dir = BACKUP_DIR
-    backup_name = current_user.username + '-backup.tar.gz'
+    backup_name = user.username + '-backup.tar.gz'
     if filename is not None:
         # Accept only direct filenames for the current user to avoid traversal.
         candidate = os.path.basename(filename)
         if candidate != filename:
             return {'result': 'error', 'reason': 'Invalid filename', 'route': 'backupget'}
-        if not _is_own_backup(candidate, current_user.username):
+        if not _is_own_backup(candidate, user.username):
             return {'result': 'error', 'reason': 'Invalid filename', 'route': 'backupget'}
         backup_name = candidate
     try:
@@ -10142,26 +10314,31 @@ def send_backup(filename: Optional[str] = Query(None), current_user: User = Depe
     # The router restores the backup only when the decoded data matches it
     return {'data': file_base64utf, 'sha256sum': hashlib.sha256(raw).hexdigest()}
 
-@app.get('/backuplist', summary="List available current user backup")
-def list_backup(current_user: User = Depends(get_current_user)):
+@app.get('/backuplist', summary="List available current user backup, or those of username for the administrator")
+def list_backup(username: Optional[str] = Query(None, pattern=USERNAME_PATTERN, title="Admin only: the user to read the backups of"),
+                current_user: User = Depends(get_current_user)):
+    user, error = _target_user(current_user, username, 'backuplist')
+    if error:
+        return error
     backup_dir = BACKUP_DIR
     try:
-        backup_glob = safe_path_join(backup_dir, glob.escape(current_user.username) + '-*backup.tar.gz')
-        backup_path = safe_path_join(backup_dir, current_user.username + '-backup.tar.gz')
+        backup_glob = safe_path_join(backup_dir, glob.escape(user.username) + '-*backup.tar.gz')
+        backup_path = safe_path_join(backup_dir, user.username + '-backup.tar.gz')
     except ValueError:
         return {'backup': False}
-    files = [fname for fname in glob.glob(backup_glob) if _is_own_backup(os.path.basename(fname), current_user.username)]
+    files = [fname for fname in glob.glob(backup_glob) if _is_own_backup(os.path.basename(fname), user.username)]
     fileData = {}
     for fname in files:
-        fileData[os.path.relpath(fname, backup_dir)] = os.stat(fname).st_mtime
+        with contextlib.suppress(FileNotFoundError):   # rotated meanwhile
+            fileData[os.path.relpath(fname, backup_dir)] = os.stat(fname).st_mtime
     sorted_files = sorted(fileData.items(), key = itemgetter(1))
     modiftime = "0"
     if os.path.isfile(backup_path):
         modiftime = os.path.getmtime(backup_path)
     if len(sorted_files) > 0:
-        return {'backup': True, 'modif': modiftime,'sorted': sorted_files}
+        return {'backup': True, 'modif': modiftime,'sorted': sorted_files, 'username': user.username}
     else:
-        return {'backup': False}
+        return {'backup': False, 'username': user.username}
 
 
 class permissions(str, Enum):
@@ -10958,6 +11135,8 @@ def _resume_user_access(username, udata, suspended):
         result = mqvpn_api({'cmd': 'add_user', 'name': username, 'key': mqvpn['user'].get('key', '')})
         if not result.get('ok'):
             LOG.warning("MQVPN control API add_user failed for %s: %s", log_safe(username), log_safe(result.get('error', result)))
+        # Its routed LAN, which remove_mqvpn took with the user
+        mqvpn_routed_resync(username)
     if os.path.isfile('/etc/openvpn/tun0.conf'):
         openvpn = suspended.get('openvpn')
         if isinstance(openvpn, dict):
@@ -11019,6 +11198,8 @@ class ModifyUser(BaseModel):
     disabled: Optional[bool] = Query(None, title="Disable or enable the user")
     vpn: Optional[VPN] = Query(None, title="VPN for the user")
     proxy: Optional[PROXY] = Query(None, title="Proxy for the user")
+    lan_group: Optional[str] = Query(None, pattern=r'^[A-Za-z0-9_.-]{0,63}$',
+                                     title="Users of one group (an HA pair) may have the same LAN; empty to leave it")
 
 @app.post('/modify_user', summary="Modify an existing user")
 @_serialise_config_write   # its access cut or put back with the flag
@@ -11043,6 +11224,13 @@ def modify_user(*, params: ModifyUser, current_user: User = Depends(get_current_
         changes['vpn'] = params.vpn
     if params.proxy is not None:
         changes['proxy'] = params.proxy
+    if params.lan_group is not None:
+        changes['lan_group'] = params.lan_group
+        # Left with another's same routed LAN, no longer shared
+        users = dict(content['users'][0])
+        users[params.username] = dict(users[params.username], lan_group=params.lan_group)
+        if _mqvpn_routed_conflict(users, params.username, _mqvpn_routed_nets(users, params.username)):
+            return {'result': 'conflict', 'reason': 'LAN overlaps another routed MQVPN LAN', 'route': 'modify_user'}
     if not changes:
         return {'result': 'error', 'reason': 'No changes provided', 'route': 'modify_user'}
     udata = content['users'][0][params.username]

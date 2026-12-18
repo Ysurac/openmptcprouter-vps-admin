@@ -325,6 +325,18 @@ class TestPostMetrics:
 
         assert captured["payload"]["timestamp"] == router_ts
 
+    def test_future_timestamp_stamped_now(self, user_client):
+        """Within the skew but ahead: it stayed the latest sample, aged 0,
+        over the ones sent once NTP put the router's clock back."""
+        captured = {}
+
+        def fake_write(username, payload):
+            captured["payload"] = payload
+
+        with patch.object(omr_metrics, "_write_interface", side_effect=fake_write):
+            self._post(user_client, {**_WAN, "timestamp": int(time.time()) + 250})
+        assert captured["payload"]["timestamp"] <= int(time.time())
+
     def test_multiple_interfaces_stored_separately(self, user_client):
         calls = []
 
@@ -769,27 +781,30 @@ class TestJSONBackend:
             assert os.stat(metrics_dir / "bob.json").st_ino == bob.st_ino
             assert sorted(backend.read_all()) == ["alice", "alice/../bob", "bob"]
 
-    def test_write_interface_uses_backend_lock(self, tmp_path):
+    def test_write_interface_locks_per_user_only(self, tmp_path):
+        """A user's write waits for its own file's lock, not another's."""
         backend = omr_metrics.JSONBackend()
-        events = []
-
-        class _LockSpy:
-            def __enter__(self):
-                events.append("enter")
-
-            def __exit__(self, exc_type, exc, tb):
-                events.append("exit")
-
         with (
             patch("builtins.open", new=_REAL_OPEN),
             patch("os.replace", new=_REAL_REPLACE),
             patch("os.path.isfile", wraps=os.path.isfile),
             patch.object(omr_metrics, "METRICS_DIR", str(tmp_path / "omr-metrics")),
-            patch.object(omr_metrics.JSONBackend, "_lock", _LockSpy()),
         ):
-            backend.write_interface("alice", _WAN)
+            os.makedirs(omr_metrics.METRICS_DIR)
+            done = {}
 
-        assert events == ["enter", "exit"]
+            def write(user):
+                backend.write_interface(user, _WAN)
+                done[user] = True
+
+            with omr_metrics._file_lock(backend._path("alice") + ".lock"):
+                threads = {u: threading.Thread(target=write, args=(u,)) for u in ("alice", "bob")}
+                for t in threads.values():
+                    t.start()
+                threads["bob"].join(5)
+                assert done == {"bob": True}
+            threads["alice"].join(5)
+        assert done == {"alice": True, "bob": True}
 
     def test_write_interface_reports_failure(self):
         backend = omr_metrics.JSONBackend()
@@ -1643,6 +1658,16 @@ class TestCostFactor:
             {"wan": {**_WAN, "cost": 0}, "wan2": _WAN2}
         )
         assert "wan" in result["probs"]
+
+    @pytest.mark.parametrize("field", [("tc", "ecn_mark", -2 ** 31), ("congestion", "score", -50),
+                                       ("signal", "quality", -1000)])
+    def test_negative_counter_gives_no_extra_quality(self, field):
+        """A wrapped counter or a qdisc reset gave its WAN ~all the weight."""
+        section, key, value = field
+        clean = {**_WAN, section: {**(_WAN.get(section) or {}), key: 0}}
+        bad = {**_WAN, section: {**(_WAN.get(section) or {}), key: value}}
+        probs = omr_metrics._compute_weights_heuristic({"wan": bad})["probs"]["wan"]
+        assert 0.0 <= probs <= omr_metrics._compute_weights_heuristic({"wan": clean})["probs"]["wan"] + 1e-9
 
 
 # ===========================================================================
@@ -5336,6 +5361,16 @@ class TestStandalonePassword:
 
     def test_noauth_dev_mode_still_starts(self, monkeypatch):
         assert self._import(monkeypatch, OMR_NOAUTH="1").app is not None
+
+    def test_non_ascii_login_refused_not_500(self, monkeypatch):
+        """compare_digest raised TypeError on non-ASCII str."""
+        import asyncio
+        from fastapi import HTTPException
+        from fastapi.security import HTTPBasicCredentials
+        module = self._import(monkeypatch, OMR_PASS="a-real-secret", OMR_USER="admin")
+        with pytest.raises(HTTPException) as exc:
+            asyncio.run(module.get_current_user(HTTPBasicCredentials(username="é", password="é")))
+        assert exc.value.status_code == 401
 
 
 class TestMetricRanges:

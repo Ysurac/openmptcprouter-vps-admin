@@ -2,25 +2,7 @@
 
 test $DEBIAN_SCRIPT_DEBUG && set -v -x
 
-action="$1"
-oldversion="$2"
-
 umask 022
-OMR_API_PASS=$(od -vN "32" -An -tx1 /dev/urandom | tr '[:lower:]' '[:upper:]' | tr -d " \n")
-OMR_ADMIN_PASS=$(od -vN "32" -An -tx1 /dev/urandom | tr '[:lower:]' '[:upper:]' | tr -d " \n")
-# use debconf
-. /usr/share/debconf/confmodule
-
-#pip3 -q install fastapi==0.99.1 jsonschema netjsonconfig python-multipart jinja2 -U
-#pip3 -q install starlette
-
-#if [ ! -f "/etc/openmptcprouter-vps-admin/omr-admin-config.json" ]; then
-#	mkdir -p /etc/openmptcprouter-vps-admin
-#	cp /usr/share/omr-admin/omr-admin-config.json /etc/openmptcprouter-vps-admin/omr-admin-config.json
-#	sed -i "s:AdminMySecretKey:$OMR_API_PASS:g" /etc/openmptcprouter-vps-admin/omr-admin-config.json
-#	sed -i "s:MySecretKey:$OMR_ADMIN_PASS:g" /etc/openmptcprouter-vps-admin/omr-admin-config.json
-#	openssl req -new -newkey rsa:2048 -days 3650 -nodes -x509 -keyout /etc/openmptcprouter-vps-admin/key.pem -out /etc/openmptcprouter-vps-admin/cert.pem -subj "/C=US/ST=Oregon/L=Portland/O=OpenMPTCProuterVPS/OU=Org/CN=www.openmptcprouter.vps"
-#fi
 
 # omradmin.py's modules are Recommends, not Depends: on Debian 12 and Ubuntu
 # the installer takes them from pip (Debian 12 has pydantic 1 only, Ubuntu's
@@ -31,8 +13,6 @@ omr_admin_modules_ok() {
 assert int(pydantic.VERSION.split(".")[0]) >= 2
 assert u.find_spec("python_multipart") or u.find_spec("multipart")' 2>/dev/null
 }
-
-db_stop
 
 # debhelper enables omr-admin.service at the first install only, and leaves
 # alone a unit the administrator disabled or masked. It was enabled and

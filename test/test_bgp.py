@@ -220,3 +220,14 @@ def test_corrupt_config_read_as_empty(bgp, admin_client):
     assert admin_client.get("/bgp").json()["config"] == {}
     assert admin_client.post("/bgp", json=_BGP).json()["result"] == "done"
     assert omr_bgp._read_cfg()["local_as"] == 65001
+
+
+def test_ipv6_scope_refused(bgp, admin_client):
+    # ip_address() takes '%' and anything after it, newlines included, and
+    # str() gave it back into BIRD's config and nft's
+    scoped = "2001:db8:1::5%x;}\nprotocol kernel k { ipv6 { export all; }; }\n#"
+    bad = dict(_BGP, neighbors=[dict(_BGP["neighbors"][0], address=scoped)])
+    assert admin_client.post("/bgp", json=bad).json()["reason"] == "Invalid neighbor address"
+    assert admin_client.post("/bgp", json=_BGP).json()["result"] == "done"
+    r = admin_client.post("/bgp/router", json={"username": "r1", "public_ip": "2001:db8:1::5%1"}).json()
+    assert r["reason"] == "Invalid public_ip"

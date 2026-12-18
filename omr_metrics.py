@@ -474,6 +474,26 @@ class AutoLearningToggle(BaseModel):
 # Storage backends
 # ---------------------------------------------------------------------------
 
+def _atomic_write(path: str, write, mode: str = 'w') -> None:
+    """Replace *path* with what write(f) puts in a unique 0600 temp file
+    (several workers may write it at once; the data holds the routers' WAN
+    addresses), fsynced first. Raises as the write does."""
+    tmp = None
+    try:
+        fd, tmp = tempfile.mkstemp(prefix=os.path.basename(path) + '.', suffix='.tmp',
+                                   dir=os.path.dirname(path) or '.')
+        with os.fdopen(fd, mode) as f:
+            write(f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+        tmp = None
+    finally:
+        if tmp is not None:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+
+
 @contextlib.contextmanager
 def _file_lock(path: str):
     """Exclusive flock on *path* (created 0600), shared by every worker process."""
@@ -544,21 +564,7 @@ def _record_purge(username: str) -> None:
         # removed router's last polls may be stamped up to that far ahead.
         # A tenant recreated within it misses its first minutes, not worse.
         data[username] = max(data.get(username, 0.0), now + _MAX_CLOCK_SKEW_S)
-        tmp = None
-        try:
-            fd, tmp = tempfile.mkstemp(prefix=os.path.basename(PURGED_USERS_FILE) + '.',
-                                       suffix='.tmp',
-                                       dir=os.path.dirname(PURGED_USERS_FILE) or '.')
-            with os.fdopen(fd, 'w') as f:
-                json.dump(data, f)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp, PURGED_USERS_FILE)
-            tmp = None
-        finally:
-            if tmp is not None:
-                with contextlib.suppress(OSError):
-                    os.unlink(tmp)
+        _atomic_write(PURGED_USERS_FILE, lambda f: json.dump(data, f))
 
 
 class JSONBackend:
@@ -567,10 +573,10 @@ class JSONBackend:
     rewrote and fsynced all of them, one at a time across the workers, and
     each decision poll parsed them all."""
 
-    # The thread lock covers the threads of one worker, the flock on the
-    # user's <file>.lock the other uvicorn workers doing the same
-    # read-modify-write.
-    _lock = threading.Lock()
+    # The flock on the user's <file>.lock serialises the read-modify-write
+    # of each user's file, between the threads of one worker as well (each
+    # takes it on its own descriptor). A class-wide thread lock on top made
+    # every user's write wait for all the others'.
 
     @staticmethod
     def _path(username: str) -> str:
@@ -669,7 +675,7 @@ class JSONBackend:
         except OSError as exc:
             LOG.error("omr_metrics JSON: cannot create %s (%s), write refused", METRICS_DIR, exc)
             return False
-        with self._lock, _file_lock(path + '.lock'):
+        with _file_lock(path + '.lock'):
             try:
                 data = self._load(path)
             except ValueError as exc:
@@ -696,31 +702,17 @@ class JSONBackend:
     @staticmethod
     def _save(path: str, data: dict) -> bool:
         """Replace *path* with *data*, under the caller's locks."""
-        tmp = None
         try:
-            # Unique 0600 temp file: the data holds the router's WAN
-            # addresses, and a fixed name would be shared by the workers.
-            fd, tmp = tempfile.mkstemp(prefix=os.path.basename(path) + '.',
-                                       suffix='.tmp', dir=os.path.dirname(path))
-            with os.fdopen(fd, 'w') as f:
-                json.dump(data, f, indent=4)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp, path)
-            tmp = None
+            _atomic_write(path, lambda f: json.dump(data, f, indent=4))
             return True
         except Exception as exc:
             LOG.error("omr_metrics JSON: write error: %s", exc)
             return False
-        finally:
-            if tmp is not None:
-                with contextlib.suppress(OSError):
-                    os.unlink(tmp)
 
     def purge_user(self, username: str) -> None:
         """Drop *username*'s snapshot (see purge_user)."""
         path = self._path(username)
-        with self._lock, _file_lock(path + '.lock'):
+        with _file_lock(path + '.lock'):
             try:
                 os.remove(path)
             except FileNotFoundError:
@@ -1943,16 +1935,7 @@ def _forecast_metric(history: list, path: tuple, thresholds: list,
     """
     hl = halflife_s if halflife_s is not None else PREDICT_HALFLIFE_S
 
-    timestamps: list = []
-    values: list = []
-    for p in history:
-        ts = p.get("timestamp")
-        v: object = p
-        for key in path:
-            v = (v or {}).get(key) if isinstance(v, dict) else None
-        if ts is not None and v is not None:
-            timestamps.append(float(ts))
-            values.append(float(v))
+    timestamps, values = _series(history, path)
 
     now = timestamps[-1] if timestamps else time.time()
     current = round(values[-1], 2) if values else None
@@ -2049,17 +2032,7 @@ def _extract_trend_features(history: list) -> list:
     Slope is computed with exponential weighting so recent samples dominate.
     """
     def _slope(path: tuple) -> Optional[float]:
-        ts_list: list = []
-        val_list: list = []
-        for p in history:
-            ts = p.get("timestamp")
-            v: object = p
-            for key in path:
-                v = (v or {}).get(key) if isinstance(v, dict) else None
-            if ts is not None and v is not None:
-                ts_list.append(float(ts))
-                val_list.append(float(v))
-        return _weighted_slope(ts_list, val_list)
+        return _weighted_slope(*_series(history, path))
 
     def _trend(path: tuple, scale: float, inv: bool) -> float:
         """slope/s → [0,1]; inv=True means lower values are better."""
@@ -2097,21 +2070,9 @@ def _predict_payload(history: list, horizon_seconds: int = 300) -> dict:
         # Not where the latest sample has none: a null latency (the check
         # failed) is what marks an interface down, and the extrapolation
         # from the older samples gave it routing weight again.
-        current: object = payload
-        for key in path:
-            current = (current or {}).get(key) if isinstance(current, dict) else None
-        if current is None:
+        if _nested_value(payload, path) is None:
             continue
-        timestamps: list = []
-        values: list = []
-        for p in history:
-            ts = p.get("timestamp")
-            v: object = p
-            for key in path:
-                v = (v or {}).get(key) if isinstance(v, dict) else None
-            if ts is not None and v is not None:
-                timestamps.append(float(ts))
-                values.append(float(v))
+        timestamps, values = _series(history, path)
 
         predicted = _predict_at(timestamps, values, target_ts, halflife_s=halflife)
         if predicted is None:
@@ -2386,6 +2347,20 @@ def _nested_value(payload: dict, path: tuple):
             return None
         cur = cur.get(key)
     return cur
+
+
+def _series(history: list, path: tuple):
+    """(timestamps, values) of the samples of *history* with a timestamp
+    and a value at *path*, as floats."""
+    timestamps: list = []
+    values: list = []
+    for p in history:
+        ts = p.get("timestamp")
+        v = _nested_value(p, path)
+        if ts is not None and v is not None:
+            timestamps.append(float(ts))
+            values.append(float(v))
+    return timestamps, values
 
 
 def _as_float(value) -> Optional[float]:
@@ -2768,19 +2743,8 @@ def _save_model(model):
     loads. A failure logged in debug only: /metrics/decision/train answered
     ok, and the workers went on with a model each."""
     global _decision_model_mtime
-    tmp = None
     try:
-        # Unique temp name: several workers may save at the same time.
-        # mkstemp creates it 0600, like the metrics it was trained on.
-        fd, tmp = tempfile.mkstemp(prefix=os.path.basename(DECISION_MODEL_FILE) + '.',
-                                   suffix='.tmp',
-                                   dir=os.path.dirname(DECISION_MODEL_FILE) or '.')
-        with os.fdopen(fd, 'wb') as f:
-            torch.save(model.state_dict(), f)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, DECISION_MODEL_FILE)
-        tmp = None
+        _atomic_write(DECISION_MODEL_FILE, lambda f: torch.save(model.state_dict(), f), 'wb')
         with _model_lock:
             if model is _decision_model:
                 # Our own save must not look like another worker's update.
@@ -2789,10 +2753,6 @@ def _save_model(model):
     except Exception as exc:
         LOG.warning("omr_decision: model not saved, the other workers keep theirs: %s", exc)
         return False
-    finally:
-        if tmp is not None:
-            with contextlib.suppress(OSError):
-                os.unlink(tmp)
 
 
 def _cost_factor(payload: dict) -> float:
@@ -2854,8 +2814,10 @@ def _compute_weights_heuristic(user_data: dict,
         lat_q    = max(0.0, 1.0 - min(lat, 500.0) / 500.0)
         loss_q   = max(0.0, 1.0 - min(float(loss),   100.0) / 100.0) if loss   is not None else 0.5
         jitter_q = max(0.0, 1.0 - min(float(jitter), 500.0) / 500.0) if jitter is not None else 0.5
-        signal_q = min(float(sig_q), 100.0) / 100.0                   if sig_q  is not None else 0.5
-        ecn_q    = max(0.0, 1.0 - min(float(ecn), 1000.0) / 1000.0)  if ecn    is not None else 1.0
+        # Clamped at both ends: a negative counter (wrapped, or a qdisc
+        # reset) or score gave its WAN an unbounded quality, ~all the weight
+        signal_q = min(max(float(sig_q), 0.0), 100.0) / 100.0         if sig_q  is not None else 0.5
+        ecn_q    = 1.0 - min(max(float(ecn), 0.0), 1000.0) / 1000.0   if ecn    is not None else 1.0
 
         if cong is not None:
             effective_cong = float(cong)
@@ -2866,7 +2828,7 @@ def _compute_weights_heuristic(user_data: dict,
                                         halflife_s=120.0)["predicted"]
                 if pred is not None:
                     effective_cong = max(effective_cong, pred)
-            cong_q = max(0.0, 100.0 - effective_cong) / 100.0
+            cong_q = (100.0 - min(max(effective_cong, 0.0), 100.0)) / 100.0
             quality = (0.35 * lat_q + 0.30 * cong_q + 0.15 * loss_q
                        + 0.10 * jitter_q + 0.05 * signal_q + 0.05 * ecn_q)
         else:
@@ -3139,15 +3101,11 @@ def _auto_reward(history: list, min_points: int = 5) -> Optional[float]:
     usual neutral 0.5.  Returns None with fewer than *min_points* samples
     (interface excluded from this training round).
     """
-    samples = [p for p in history if isinstance(p, dict)]
+    samples = _valid_history(history)
     if len(samples) < min_points:
         return None
 
-    online = [
-        p for p in samples
-        if not (p.get("status") and p.get("status") != "online")
-        and p.get("latency") is not None
-    ]
+    online = [p for p in samples if not _is_interface_down(p)]
     availability = len(online) / len(samples)
     if not online:
         return 0.0
@@ -3935,9 +3893,12 @@ def create_router(get_current_user, get_current_active_user, User) -> APIRouter:
         now = int(time.time())
         # Latest-snapshot and staleness logic trust this timestamp: a router
         # with a clock far off would pin its sample as "latest" for good.
-        # Keep accepting it, stamped with the receive time instead.
+        # Keep accepting it, stamped with the receive time instead. Never
+        # ahead of it: a sample up to 300 s in the future stayed the latest,
+        # aged 0, over the ones its router sent once NTP put it back.
         if payload.get('timestamp') is None or abs(payload['timestamp'] - now) > _MAX_CLOCK_SKEW_S:
             payload['timestamp'] = now
+        payload['timestamp'] = min(payload['timestamp'], now)
         if not _metrics_post_allowed(target, payload['interface']):
             raise HTTPException(status_code=429, detail="Metrics posted too often for this interface")
         accepted = await asyncio.to_thread(_accept_interface, target, payload['interface'])
@@ -4069,7 +4030,8 @@ def create_router(get_current_user, get_current_active_user, User) -> APIRouter:
         # predict=true weights were mixed into the plain ones.
         ema_probs = await asyncio.to_thread(_apply_ema, target, result.get("probs", {}),
                                             target == current_user.username and not predict)
-        smoothed_probs = _maybe_explore(ema_probs)
+        # In a thread too: it re-reads omr-admin-config.json (_auto_cfg)
+        smoothed_probs = await asyncio.to_thread(_maybe_explore, ema_probs)
         int_weights = {iface: max(1, round(p * 255)) for iface, p in smoothed_probs.items()}
         output = {k: v for k, v in result.items() if k != "probs"}
 

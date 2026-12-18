@@ -29,7 +29,6 @@ jobs:
             fastapi \
             uvicorn \
             pyjwt \
-            passlib \
             python-multipart \
             requests \
             httpx \
@@ -37,9 +36,7 @@ jobs:
             netaddr \
             netifaces \
             pydantic \
-            pytest \
-            pytest-asyncio \
-            anyio
+            pytest
 
       - name: Run unit tests
         run: python -m pytest test/ -v

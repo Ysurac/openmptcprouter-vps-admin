@@ -165,6 +165,132 @@ class TestWildcardDnat:
         assert r.json()["result"] == "done"
         assert add.called
 
+
+# ---------------------------------------------------------------------------
+# username: the administrator acting on a router's redirections and backups
+# ---------------------------------------------------------------------------
+
+class TestAdminUsername:
+    FW = {"name": "x", "port": "80", "proto": "tcp", "fwtype": "DNAT"}
+
+    @pytest.mark.parametrize("method,route,extra", [
+        ("post", "/firewalllist", {"name": "redirect"}), ("post", "/shorewalllist", {"name": "redirect"}),
+        ("post", "/firewallopen", FW), ("post", "/shorewallopen", FW),
+        ("post", "/firewallclose", FW), ("post", "/shorewallclose", FW),
+        ("post", "/backuppost", {"data": "eA=="}), ("get", "/backupget", {}), ("get", "/backuplist", {}),
+    ])
+    def test_only_the_administrator_and_a_known_user(self, method, route, extra):
+        def call(user, username):
+            app.dependency_overrides[omr_admin.get_current_user] = lambda: user
+            try:
+                client = _ASGITestClient(app, raise_server_exceptions=False)
+                args = {**extra, "username": username}
+                r = client.post(route, json=args) if method == "post" else client.get(route, params=args)
+            finally:
+                app.dependency_overrides.pop(omr_admin.get_current_user, None)
+            return r
+        admin = omr_admin.User(username="admin", permissions="admin")
+        with (
+            patch("omr_admin._fw_port_add") as add, patch("omr_admin._fw_port_del") as delete, patch("os.link") as link,
+        ):
+            # the main router too: server-wide settings are its, not the others' files
+            for user in (OTHER, PRIMARY):
+                other = "openmptcprouter" if user is OTHER else "readonly"
+                assert call(user, other).json() == {"result": "permission", "reason": "Need admin user", "route": route[1:]}
+            assert call(admin, "nobody").json() == {"result": "error", "reason": "User doesnt exist", "route": route[1:]}
+            assert call(admin, "../etc").status_code == 422
+        assert not add.called and not delete.called and not link.called
+
+    def test_ports_are_the_routers(self, admin_client):
+        config = _config()
+        config["users"][0]["readonly"]["fw_ports"] = [_dnat("8080")]
+        with (
+            patch("builtins.open", side_effect=_open_with({CONFIG_PATH: json.dumps(config)})),
+            patch("omr_admin._fw_port_add", return_value=None) as add, patch("omr_admin._fw_port_del") as delete,
+        ):
+            rules = admin_client.post("/firewalllist", json={"name": "redirect", "username": "readonly"}).json()["list"]
+            # 'readonly' is a ro user: the administrator's rights count, not its own
+            opened = admin_client.post("/firewallopen", json={**self.FW, "username": "readonly"}).json()
+            closed = admin_client.post("/firewallclose", json={**self.FW, "username": "readonly"}).json()
+        assert len(rules) == 1 and "\t8080\t# OMR readonly redirect x " in rules[0]
+        assert opened["result"] == closed["result"] == "done"
+        assert {call.args[0] for call in add.call_args_list + delete.call_args_list} == {"readonly"}
+
+    def test_firewall_rules_are_closed_as_listed(self, admin_client, other_client):
+        entry = {**_dnat("8080-8090", "2001:db8::1", "udp", 6), "dest_ip": "2001:db8::2", "comment": " --- camera"}
+        config = _config()
+        config["users"][0]["readonly"]["fw_ports"] = [entry]
+        with (
+            patch("builtins.open", side_effect=_open_with({CONFIG_PATH: json.dumps(config)})),
+            patch("omr_admin._fw_port_del") as delete,
+        ):
+            assert other_client.get("/firewall_rules").json()["result"] == "permission"
+            app.dependency_overrides[omr_admin.get_current_user] = lambda: omr_admin.User(username="admin", permissions="admin")
+            users = admin_client.get("/firewall_rules").json()["users"]
+            assert set(users) == {"admin", "openmptcprouter", "readonly"}
+            rule, = users["readonly"]
+            assert rule["comment"] == "camera"
+            admin_client.post("/firewallclose", json={**rule, "username": "readonly"})
+        assert omr_admin._fw_port_key(entry) in [
+            (name, port, proto, fwtype, family, source_dip, dest_ip)
+            for _user, port, proto, name, fwtype, family, source_dip, dest_ip in (call.args for call in delete.call_args_list)]
+
+    def test_port_of_another_router_still_refused(self, admin_client):
+        config = _config()
+        config["users"][0]["openmptcprouter"]["fw_ports"] = [_dnat("80")]
+        with (
+            patch("builtins.open", side_effect=_open_with({CONFIG_PATH: json.dumps(config)})),
+            patch("omr_admin._fw_port_add", return_value=None) as add,
+        ):
+            r = admin_client.post("/firewallopen", json={**self.FW, "username": "readonly"})
+        assert r.json()["reason"] == "Port already redirected by another user"
+        assert not add.called
+
+    @pytest.mark.real_env
+    def test_backups_are_the_routers(self, admin_client, tmp_path):
+        (tmp_path / "openmptcprouter-backup.tar.gz").write_bytes(b"main")
+        with (
+            patch("omr_admin.BACKUP_DIR", str(tmp_path)), patch("omr_admin.read_omr_config", return_value=_config()),
+            patch("omr_admin.OMR_CONFIG_LOCK_FILE", str(tmp_path / ".lock")),
+        ):
+            r = admin_client.post("/backuppost", json={"data": "eA==", "username": "readonly"})
+            assert r.json() == {"result": "done", "route": "backuppost"}
+            names = [name for name, _ in admin_client.get("/backuplist", params={"username": "readonly"}).json()["sorted"]]
+            got = admin_client.get("/backupget", params={"username": "readonly"}).json()
+            other = admin_client.get("/backupget", params={"username": "readonly",
+                                                           "filename": "openmptcprouter-backup.tar.gz"}).json()
+            assert admin_client.get("/backuplist").json() == {"backup": False, "username": "admin"}
+        assert names and all(name.startswith("readonly-") for name in names)
+        assert got["data"] == "eA=="
+        assert other["reason"] == "Invalid filename"
+        assert (tmp_path / "openmptcprouter-backup.tar.gz").read_bytes() == b"main"
+
+    @pytest.mark.real_env
+    def test_backup_of_a_removed_user_not_kept(self, admin_client, tmp_path):
+        """Posted while /remove_user ran: kept, and given to the next user of that name."""
+        config = _config()
+        del config["users"][0]["readonly"]
+        with (
+            patch("omr_admin.BACKUP_DIR", str(tmp_path)), patch("omr_admin.read_omr_config", return_value=config),
+            patch("omr_admin.OMR_CONFIG_LOCK_FILE", str(tmp_path / ".lock")),
+        ):
+            app.dependency_overrides[omr_admin.get_current_user] = lambda: omr_admin.User(username="readonly")
+            r = admin_client.post("/backuppost", json={"data": "eA=="})
+        assert r.json()["reason"] == "User doesnt exist"
+        assert sorted(p.name for p in tmp_path.iterdir()) == [".lock"]
+
+    def test_rotation_tolerates_files_gone(self, tmp_path):
+        """Two requests rotating at once: the second's remove was a 500."""
+        for i in range(3):
+            (tmp_path / f"u-{i}-backup.tar.gz").write_bytes(b"x")
+        real_remove = os.remove
+
+        def remove_twice(path):
+            real_remove(path)
+            real_remove(path)   # as if another request had removed it first
+        with patch("os.remove", side_effect=remove_twice):
+            omr_admin.delete_oldest_files(str(tmp_path / "u-*-backup.tar.gz"), keep=1)
+
     def test_name_with_a_newline_refused(self, other_client):
         r = other_client.post("/firewallopen", json={"name": "a\nb", "port": "80", "proto": "tcp", "fwtype": "ACCEPT"})
         assert r.json()["reason"] == "Invalid name or comment"

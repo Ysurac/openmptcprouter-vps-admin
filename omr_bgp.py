@@ -384,6 +384,15 @@ class BgpRouterRemove(BaseModel):
     family: Optional[Literal[4, 6]] = None
 
 
+def _ip(value):
+    """ip_address(*value*), without an IPv6 scope: '%' and any text after
+    it, newlines included, went as is into BIRD's config and nft's, and
+    past the string compares with the other routers' and the VPS's."""
+    if '%' in value:
+        raise ValueError(value)
+    return ipaddress.ip_address(value)
+
+
 def _in_pools(addr, pools):
     # an address is never in a network of the other family
     return any(addr in ipaddress.ip_network(p) for p in pools)
@@ -430,7 +439,7 @@ def create_router(get_current_active_user, User, mqvpn_status, vps_addresses) ->
         neighbors = []
         for n in params.neighbors:
             try:
-                address = ipaddress.ip_address(n.address)
+                address = _ip(n.address)
             except ValueError:
                 return _error('Invalid neighbor address', 'bgp')
             if address.is_link_local:
@@ -467,7 +476,7 @@ def create_router(get_current_active_user, User, mqvpn_status, vps_addresses) ->
         addr = None
         if params.public_ip:
             try:
-                addr = ipaddress.ip_address(params.public_ip)
+                addr = _ip(params.public_ip)
             except ValueError:
                 return _error('Invalid public_ip', 'bgp/router')
             if params.family and params.family != addr.version:
