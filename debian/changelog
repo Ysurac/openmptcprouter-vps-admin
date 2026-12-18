@@ -1,3 +1,21 @@
+omr-vps-admin (0.19+20261218) unstable; urgency=medium
+
+  * /mqvpn_routed: a read-write user routes its LANs (its lanips of a router range) through MQVPN, the router no longer masquerading them. They go to server.json's user_routes and to the running daemon (set_user_routes), omr-service routes them to mqvpn0 and the VPS masquerades them. MQVPN sends a LAN address to the session that last sent from it, so the routers of one LAN (an HA pair, each its own user) can all route that same network; a LAN overlapping another routed user's without being the same network is refused (conflict), here and by /lan. /lan sets a routed user's new LANs live. /config gives it as mqvpn.routed
+  * A user removed drops its MQVPN user_routes with its path policy: a re-added name got them back
+  * /mqvpn_routed and /lan with client2client: the same LAN only for users the administrator put in one lan_group (/modify_user): two sites left on the default LAN, or a router copying another's, got its traffic
+  * /mqvpn_routed refuses a user without a routable LAN (error): told routed, its router stopped its NAT with no route back. server.json is written before the flag is saved
+  * The MQVPN user_routes are written again at startup (a VPS update reinstalls server.json without them) and when a suspended user is enabled again: its router, told routed, was cut off
+  * /bgp and /bgp/router refuse an IPv6 address with a scope ('%'): its text, newlines included, went into BIRD's config and nft's, and past the checks against the other routers' and the VPS's addresses
+  * /backuppost puts the backup in place under the config lock, refused for a user removed meanwhile: it was kept and given to the next user of that name. Two backups rotating at once, and /backuplist during a rotation, no longer answer 500
+  * /firewall_rules lists the administrator's rules too (the service ports /openvpn, /mqvpn... open for it)
+  * omr_metrics: the heuristic scorer clamps a negative counter or score (a wrapped counter gave its WAN all the weight); a router timestamp ahead of the VPS clock is stamped with the receive time; the JSON backend no longer makes every user's write wait for the others'; the exploration step runs off the event loop; the standalone wrapper answers 401, not 500, to non-ASCII credentials
+  * debian: postinst's unused passwords, debconf and commented code removed; python3-aiofiles dropped from Depends
+  * /firewalllist, /firewallopen and /firewallclose (and their /shorewall aliases) take username from the administrator, to act on a router's rules, refused as that router's own would be (port of another user, port used by the server). Anyone else giving another user gets permission, not their own ports changed instead
+  * /firewall_rules: the administrator lists every router's rules, each with the fields /firewallclose takes to remove it (/firewalllist's lines have no family, and a name or a comment in them can look like the rest)
+  * /backuppost, /backupget and /backuplist take username from the administrator, to act on a router's backups (permission for anyone else). /backuplist gives the username the backups are of
+
+ -- OpenMPTCProuter <contact@openmptcprouter.com>  Fri, 18 Dec 2026 00:00:00 +0100
+
 omr-vps-admin (0.19+20261208) unstable; urgency=medium
 
   * /amneziawg: AmneziaWG (WireGuard with junk packets and other headers, for networks where DPI blocks WireGuard) on its own server interface wg-awg0 (10.255.245.0/24, /etc/amnezia/amneziawg/wg-awg0.conf), its peers kept per user as /wireguard's (amneziawg_peers). /config gives its key, address, port and obfuscation settings (Jc, Jmin, Jmax, S1-S4, H1-H4, I1-I5), empty when it isn't installed. Its port is opened as the main router's, its obfuscation settings kept in [Interface] at each rewrite
