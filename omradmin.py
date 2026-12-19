@@ -47,6 +47,19 @@ from ipaddress import ip_address, IPv4Address, IPv6Address
 import logging
 import asyncio
 import contextlib
+
+# asyncio.to_thread() is Python 3.9+. The installer still runs omr-admin on
+# Ubuntu 20.04 (Python 3.8) when the OS is kept on its own release
+# (UPDATE_OS=no), where /speedtest otherwise raises AttributeError. This is the
+# same default-executor offload; contextvars are not propagated, which the call
+# sites here (_mptcp_status_for_ip) do not use.
+if hasattr(asyncio, "to_thread"):
+    _to_thread = asyncio.to_thread
+else:
+    async def _to_thread(func, *args, **kwargs):
+        loop = asyncio.get_event_loop()
+        return await loop.run_in_executor(None, functools.partial(func, *args, **kwargs))
+
 import itertools
 import fcntl
 import threading
@@ -11421,7 +11434,7 @@ async def speedtest(request: Request, size: Optional[int] = Query(10), current_u
     try:
         # ss and /proc, not on the event loop every other request of the worker
         # (/token included) waits on
-        mptcp = await asyncio.to_thread(_mptcp_status_for_ip, request.client.host)
+        mptcp = await _to_thread(_mptcp_status_for_ip, request.client.host)
     except BaseException:
         _speedtest_end(current_user.username)
         raise
@@ -11460,7 +11473,7 @@ async def speedtestul(request: Request, current_user: User = Depends(get_current
     if not _speedtest_start(current_user.username):
         return _speedtest_busy()
     try:
-        mptcp = await asyncio.to_thread(_mptcp_status_for_ip, request.client.host)
+        mptcp = await _to_thread(_mptcp_status_for_ip, request.client.host)
         start = time.time()
         size = 0
         # Nothing timed the body out: an upload whose WAN dropped mid-test
