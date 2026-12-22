@@ -220,6 +220,21 @@ def test_back_to_applied_after_a_refused_config(bgp, monkeypatch):
     assert "203.0.113.1" in apply.call_args.args[1]
 
 
+def test_same_config_applied_again_after_file_removed(bgp, monkeypatch):
+    # omr-bgp.json removed and written again unchanged: skipped as already
+    # applied, the BGP sessions never came back
+    (bgp / "omr-bgp.json").write_text(json.dumps(_BGP))
+    monkeypatch.setattr(omr_bgp, "_mqvpn_status", lambda: {"clients": []})
+    apply = MagicMock(return_value=True)
+    monkeypatch.setattr(omr_bgp, "_apply", apply)
+    omr_bgp.sync_once()
+    (bgp / "omr-bgp.json").unlink()
+    omr_bgp.sync_once()
+    (bgp / "omr-bgp.json").write_text(json.dumps(_BGP))
+    omr_bgp.sync_once()
+    assert apply.call_count == 2
+
+
 def test_refused_config_retried_every_few_minutes_only(bgp, monkeypatch):
     # BIRD down: every 10 s round rewrote, reloaded and logged
     (bgp / "omr-bgp.json").write_text(json.dumps(dict(_BGP, routers={"r1": {"ipv4": "203.0.113.1"}})))

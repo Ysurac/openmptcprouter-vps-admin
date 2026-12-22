@@ -294,6 +294,9 @@ names `omr_routers`, `omr_routers6` and `omr_<neighbor>` there.
   BIRD stopped) is logged and BIRD keeps running the previous one; the nft
   table is loaded all the same. The same config is tried again every 5
   minutes, a changed one at once.
+- **Config removed:** without `omr-bgp.json` the module does nothing, and
+  takes nothing down (see [Uninstall](#uninstall)). Written again, even
+  unchanged, everything is applied again within 10 seconds.
 - **MQVPN unreachable:** the announcements are kept for up to 2 failed
   status requests in a row, and withdrawn at the third. A short control socket
   hiccup doesn't make every route flap, nor does omr-admin starting before

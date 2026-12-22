@@ -294,7 +294,12 @@ def _leader():
 
 def sync_once():
     global _applied, _failed, _mqvpn_failures
-    if not os.path.isfile(BGP_FILE) or not _leader():
+    if not os.path.isfile(BGP_FILE):
+        # Removed (Uninstall), what was live may be gone too: the same
+        # config written again was taken as applied and skipped
+        _applied = _failed = None
+        return
+    if not _leader():
         return
     connected = _connected_users()
     if connected is None:

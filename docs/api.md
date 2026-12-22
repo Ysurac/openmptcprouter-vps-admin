@@ -265,7 +265,8 @@ gateway changes. `/metrics/prometheus` exposes current anomaly flags as
 Provided by the optional [omr_bgp.py](../omr_bgp.py) module, mounted at startup
 when importable. Each router gets one IPv4 and/or one IPv6 of pools routed to
 the VPS, mapped 1:1 (nft DNAT/SNAT, table `inet omr_bgp`) on its MQVPN fixed IP
-or its 6in4 tunnel endpoint. BIRD 3 announces `<ip>/32` or `/128` to the
+or its 6in4 tunnel endpoint; its LANs routed through MQVPN (`/mqvpn_routed`)
+leave with its public IPv4 too. BIRD 3 announces `<ip>/32` or `/128` to the
 neighbors of the same family only while the router has a live MQVPN session,
 checked every 10 s. See [omr-bgp.md](omr-bgp.md) for the setup
 (`install_omr-bgp.sh`) and the details. Config in
