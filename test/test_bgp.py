@@ -22,6 +22,7 @@ _BGP = {"local_as": 65001,
 _INNER = {"r1": {"ipv4": ["10.255.220.5"], "ipv6": ["fd00::a00:6", "fda2:b17b:c16e::/48"]},
           "r2": {"ipv4": ["10.255.220.6"]}}
 _INNER_FILES = dict(_INNER, nofixed={"ipv6": ["fd00::a00:a"]},
+                    r1=dict(_INNER["r1"], ipv4=["10.255.220.5", "192.168.1.0/24"]),
                     main={"ipv6": ["fd00::a00:2"]})
 
 
@@ -42,7 +43,11 @@ def bgp(tmp_path, monkeypatch):
         {"name": "r1", "key": "k", "fixed_ip": "10.255.220.5"},
         {"name": "r2", "key": "k", "fixed_ip": "10.255.220.6"},
         {"name": "nofixed", "key": "k"},
-        {"name": "bad", "key": "k", "fixed_ip": "10.0.0.1; flush ruleset"}]}))
+        {"name": "bad", "key": "k", "fixed_ip": "10.0.0.1; flush ruleset"}],
+        # r1's routed LAN (/mqvpn_routed), once; none for a user without a fixed IP
+        "user_routes": [{"user": "r1", "prefix": "192.168.1.0/24"}, {"user": "r1", "prefix": "192.168.1.0/24"},
+                        {"user": "r1", "prefix": "192.168.2.0/24 } accept"}, {"user": "r1", "prefix": "fd00::/64"},
+                        {"user": "nofixed", "prefix": "192.168.3.0/24"}, "junk"]}))
     # trailing comma: omr-admin accepts it
     (tmp_path / "omr-admin-config.json").write_text(
         '{"users": [{"r1": {"userid": 1}, "r2": {"userid": 2}, "nofixed": {"userid": 3}, "bad": {"userid": 4},'
@@ -196,6 +201,23 @@ def test_nat_applied_when_bird_refuses(bgp, monkeypatch):
         omr_bgp.sync_once()
     assert [c.args[0][0] for c in run.call_args_list] == ["birdc", "nft"]
     assert omr_bgp._applied is None   # retried later
+
+
+def test_back_to_applied_after_a_refused_config(bgp, monkeypatch):
+    # BIRD down: a refused config still replaced the nft table, and going
+    # back to the last applied one was skipped, its DNAT left out
+    (bgp / "omr-bgp.json").write_text(json.dumps(dict(_BGP, routers={"r1": {"ipv4": "203.0.113.1"}})))
+    monkeypatch.setattr(omr_bgp, "_mqvpn_status", lambda: {"clients": [{"user": "r1"}]})
+    apply = MagicMock(return_value=True)
+    monkeypatch.setattr(omr_bgp, "_apply", apply)
+    omr_bgp.sync_once()
+    apply.return_value = False
+    monkeypatch.setattr(omr_bgp, "_mqvpn_status", lambda: {"clients": []})
+    omr_bgp.sync_once()
+    monkeypatch.setattr(omr_bgp, "_mqvpn_status", lambda: {"clients": [{"user": "r1"}]})
+    omr_bgp.sync_once()
+    assert apply.call_count == 3
+    assert "203.0.113.1" in apply.call_args.args[1]
 
 
 def test_refused_config_retried_every_few_minutes_only(bgp, monkeypatch):

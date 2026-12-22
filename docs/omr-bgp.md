@@ -10,12 +10,15 @@ Without the module, omr-admin works as before. To disable it, follow
 [Uninstall](#uninstall): removing `omr_bgp.py` alone leaves the last routes
 announced by BIRD and the `omr_bgp` nft table loaded.
 
-> **Not tested in real conditions.** Only the API, the generated BIRD and nft
-> configs and the announce/withdraw sync have been checked, by unit tests and
-> on a test VPS with no BGP neighbor. No session with a real upstream, no pool
-> actually routed to a VPS, and no traffic through the DNAT/SNAT have been
-> tested yet. Try it on a VPS you can reach by other means (provider console)
-> before relying on it.
+> **Tested on a bench, not with a real provider.** On a test VPS (BIRD 3.1.8,
+> mqvpn 0.24.0), against a BIRD upstream in a network namespace and a real
+> MQVPN client: IPv4 and IPv6 BGP sessions with and without MD5, announce on
+> connect and withdraw on disconnect, and TCP traffic both ways through the
+> DNAT/SNAT, the router's ULA included. Not tested yet: a real upstream on
+> the VPS's public interface, a pool actually routed to it, an OpenMPTCProuter
+> router behind the public IPs, and a routed LAN (`/mqvpn_routed`) going out
+> through them. Try it on a VPS
+> you can reach by other means (provider console) before relying on it.
 
 ## How it works
 
@@ -33,7 +36,12 @@ announced by BIRD and the `omr_bgp` nft table loaded.
 - Each router (omr-admin user) can be given one **public IPv4** and one
   **public IPv6** of the pools (`POST /bgp/router`). They are mapped on the
   router's inner addresses:
-  - IPv4: its **MQVPN fixed IP** (`POST /mqvpn_user`);
+  - IPv4: its **MQVPN fixed IP** (`POST /mqvpn_user`). A router whose LAN
+    is routed through MQVPN (`/mqvpn_routed`) doesn't masquerade it: outgoing
+    traffic from its routed LANs is translated too, so they share the public
+    IPv4. Two routers of one `lan_group` (an HA pair) connected at once both
+    match their shared LAN, which then leaves with one of their public IPv4s;
+    inbound traffic still goes to each router's own fixed IP;
   - IPv6: its **6in4 tunnel endpoint**, the `REMOTEIP6` the router set with
     `/vpnips` (`ip6in4.remoteip` in its `/config`). Outgoing traffic from its
     ULA prefix (`fc00::/7`) is translated too, so the router's LAN shares the
@@ -46,8 +54,10 @@ announced by BIRD and the `omr_bgp` nft table loaded.
   - the nft table `inet omr_bgp` maps the public IP 1:1 on the inner
     address: inbound traffic to the public IP goes to the router (DNAT), and
     what the router sends leaves with the public IP (SNAT).
-- When the session is lost, the routes are withdrawn and the mappings
-  removed within 10 seconds.
+- When the session ends, the routes are withdrawn and the mappings removed
+  within 10 seconds. A router that disappears without closing it (power cut,
+  every link down) is noticed by MQVPN only at its idle timeout: about 110
+  seconds with mqvpn 0.24.0, during which its addresses stay announced.
 
 The router needs no configuration: the NAT happens on the VPS. The VPS
 firewall already forwards DNAT-ed traffic to the VPN and 6in4 interfaces.
@@ -282,7 +292,8 @@ names `omr_routers`, `omr_routers6` and `omr_<neighbor>` there.
   rewrites `omr-bgp.conf`, runs `birdc configure` and loads the nft table in a
   single transaction, only when something changed. A config BIRD refuses (or
   BIRD stopped) is logged and BIRD keeps running the previous one; the nft
-  table is loaded all the same. The next round tries again.
+  table is loaded all the same. The same config is tried again every 5
+  minutes, a changed one at once.
 - **MQVPN unreachable:** the announcements are kept for up to 2 failed
   status requests in a row, and withdrawn at the third. A short control socket
   hiccup doesn't make every route flap, nor does omr-admin starting before

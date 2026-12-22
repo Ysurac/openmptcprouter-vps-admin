@@ -14,7 +14,8 @@
 #     protocols omr_routers and omr_routers6, exported by every
 #     omr_<neighbor> BGP protocol of the same family as its address)
 #   - DNATs the traffic to the public IP to the inner address, and SNATs
-#     what the router sends from it (and, in IPv6, from its ULA prefix) to
+#     what the router sends from it (and from its routed LANs in IPv4, its
+#     ULA prefix in IPv6) to
 #     the public IP (nft table inet omr_bgp, ahead of the VPS's own nat chains)
 # so the router enters and exits by its public IP, and only through a VPS
 # it is connected to: with several VPS announcing the same pool, the
@@ -138,18 +139,27 @@ def _family(addr):
 
 
 def _inner_addresses():
-    """{username: {'ipv4': [fixed ip], 'ipv6': [6in4 endpoint, ula]}}: the
+    """{username: {'ipv4': [fixed ip, routed lans], 'ipv6': [6in4 endpoint, ula]}}: the
     first one is the DNAT target, all are SNAT sources. Checked here: they
     end up in the nft ruleset."""
     inner = {}
     try:
         with open(MQVPN_FILE) as f:
-            users = json.load(f).get('users', [])
+            mqvpn = json.load(f)
+        users, routes = mqvpn.get('users', []), mqvpn.get('user_routes', [])
     except (OSError, ValueError, AttributeError):
-        users = []
+        users, routes = [], []
     for u in users:
         with contextlib.suppress(TypeError, KeyError, ValueError):
             inner.setdefault(u['name'], {})['ipv4'] = [str(ipaddress.IPv4Address(u['fixed_ip']))]
+    # A routed LAN (/mqvpn_routed) reaches the VPS unmasqueraded by the
+    # router: left out, it went out with the VPS's own address
+    for r in routes if isinstance(routes, list) else []:
+        with contextlib.suppress(TypeError, KeyError, ValueError, AttributeError):
+            v4 = inner[r['user']]['ipv4']
+            net = str(ipaddress.IPv4Network(r['prefix']))
+            if net not in v4:
+                v4.append(net)
     try:
         with open(OMR_CONFIG_FILE) as f:
             # a trailing comma, as omr-admin reads it
@@ -310,7 +320,9 @@ def sync_once():
         _applied, _failed = wanted, None
         LOG.info("omr_bgp: %d route(s) announced", len(active))
     else:
-        _failed = (wanted, APPLY_RETRY_ROUNDS)
+        # nft may be live with it all the same: going back to _applied
+        # was skipped, and the DNAT it had stayed removed
+        _applied, _failed = None, (wanted, APPLY_RETRY_ROUNDS)
 
 
 async def _loop():
