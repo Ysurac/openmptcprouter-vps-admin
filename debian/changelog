@@ -1,3 +1,12 @@
+omr-vps-admin (0.19+20261222) unstable; urgency=medium
+
+  * omr_bgp: a router's LANs routed through MQVPN (/mqvpn_routed, server.json user_routes) leave with its public IPv4 too: not masqueraded by the router, they went out with the VPS's own address. Two routers of one lan_group connected at once can't be told apart on mqvpn0: their LAN leaves with one of their public IPv4s
+  * omr_bgp: a config BIRD refused (BIRD stopped) still replaced the nft table, but going back to the last applied config was skipped: its DNAT stayed removed, and BIRD, started again, announced nothing until omr-admin restarted
+  * omr_bgp: omr-bgp.json removed and written again unchanged (Uninstall, then the same /bgp) was taken as already applied: no BGP session and no nft table until something else changed
+  * docs/omr-bgp.md: tested end to end on a bench (BIRD upstream in a netns, real MQVPN client: IPv4 and IPv6 sessions with MD5, announce and withdraw, TCP both ways through the DNAT/SNAT, routed LAN); a router lost without closing its MQVPN session stays announced until MQVPN's idle timeout (~110 s with mqvpn 0.24.0)
+
+ -- OpenMPTCProuter <contact@openmptcprouter.com>  Tue, 22 Dec 2026 00:00:00 +0100
+
 omr-vps-admin (0.19+20261218) unstable; urgency=medium
 
   * /mqvpn_routed: a read-write user routes its LANs (its lanips of a router range) through MQVPN, the router no longer masquerading them. They go to server.json's user_routes and to the running daemon (set_user_routes), omr-service routes them to mqvpn0 and the VPS masquerades them. MQVPN sends a LAN address to the session that last sent from it, so the routers of one LAN (an HA pair, each its own user) can all route that same network; a LAN overlapping another routed user's without being the same network is refused (conflict), here and by /lan. /lan sets a routed user's new LANs live. /config gives it as mqvpn.routed
