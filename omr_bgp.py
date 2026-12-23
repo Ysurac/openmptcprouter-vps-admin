@@ -22,6 +22,13 @@
 # upstream follows the router. A lost session is withdrawn within
 # BGP_INTERVAL seconds. Setup (install_omr-bgp.sh) and details: docs/omr-bgp.md
 #
+# A router can also be given a public IPv4 prefix of the pools (a /24 to
+# /30), routed to it without NAT for its LAN hosts: announced while it is
+# connected, routed to the MQVPN tun (kernel route, proto ROUTE_PROTO) and
+# to its session (MQVPN user_routes, written by omradmin), and let in by
+# the forward chain bgp_forward of table inet omr (nftables/omr.nft jumps
+# to it).
+#
 # Files
 # -----
 # /etc/openmptcprouter-vps-admin/omr-bgp.json  config, written by the endpoints
@@ -47,6 +54,11 @@
 #                          IPv6 the router's 6in4 tunnel (POST /vpnips)
 # POST /bgp/router/remove  {"username": "router1", "family": 6}
 #                          family optional: both addresses
+# POST /bgp/prefix         {"username": "router1", "prefix": "203.0.113.8/29"}
+#                          or {"username": "router1", "prefixlen": 29}: first
+#                          free prefix of that length (default 29). Needs an
+#                          MQVPN user
+# POST /bgp/prefix/remove  {"username": "router1"}
 
 import asyncio
 import contextlib
@@ -80,15 +92,22 @@ MQVPN_FAILURES_MAX = 3
 # or refusing it, every round rewrote it, reloaded the nft table and logged,
 # 8640 warnings a day. A changed config is tried at once.
 APPLY_RETRY_ROUNDS = 30
+# Kernel routes of the routed prefixes: their own protocol number, so the
+# ones of a prefix taken back are found again and deleted
+ROUTE_PROTO = '77'
+# A /32 is the 1:1 address; past /24, ask the upstream for a routed pool
+PREFIX4_MIN, PREFIX4_MAX = 24, 30
 
 # fullmatch: with match, '$' also took a trailing newline into BIRD's config
 _NAME_RE = re.compile(r'[A-Za-z0-9_]{1,32}')
 # Printable ASCII but space, " and \ : the password is a BIRD string
 _PASSWORD_RE = re.compile(r'[!#-\[\]-~]{1,80}')
 _ULA_NET = ipaddress.IPv6Network('fc00::/7')
+_IFACE_RE = re.compile(r'[A-Za-z0-9_.-]{1,15}')
 
 _mqvpn_status = None     # omradmin's _mqvpn_status, set by create_router()
 _vps_addresses = None    # every address of the VPS's interfaces, as str
+_sync_routes = None      # omradmin's: rewrites a user's MQVPN user_routes
 _task = None
 _leader_fd = None
 _applied = None
@@ -98,17 +117,24 @@ _mqvpn_failures = 0
 
 # ---- config ----------------------------------------------------------------
 
+def _load_cfg():
+    """Raises FileNotFoundError without a config, ValueError on a broken one."""
+    with open(BGP_FILE) as f:
+        cfg = json.load(f)
+    if not isinstance(cfg, dict):
+        raise ValueError('not a JSON object')
+    return cfg
+
+
 def _read_cfg():
     try:
-        with open(BGP_FILE) as f:
-            cfg = json.load(f)
+        return _load_cfg()
     except FileNotFoundError:
         return {}
     except ValueError:
         # Every endpoint answered 500 for good: POST /bgp writes it again
         LOG.warning("omr_bgp: %s is not valid JSON, read as empty", BGP_FILE)
         return {}
-    return cfg if isinstance(cfg, dict) else {}
 
 
 def _write_cfg(cfg):
@@ -138,10 +164,11 @@ def _family(addr):
     return 'ipv%d' % ipaddress.ip_address(addr).version
 
 
-def _inner_addresses():
+def _inner_addresses(routed=()):
     """{username: {'ipv4': [fixed ip, routed lans], 'ipv6': [6in4 endpoint, ula]}}: the
     first one is the DNAT target, all are SNAT sources. Checked here: they
-    end up in the nft ruleset."""
+    end up in the nft ruleset. *routed*: the public prefixes routed to the
+    routers, in user_routes too but leaving with their own addresses."""
     inner = {}
     try:
         with open(MQVPN_FILE) as f:
@@ -158,7 +185,7 @@ def _inner_addresses():
         with contextlib.suppress(TypeError, KeyError, ValueError, AttributeError):
             v4 = inner[r['user']]['ipv4']
             net = str(ipaddress.IPv4Network(r['prefix']))
-            if net not in v4:
+            if net not in v4 and net not in routed:
                 v4.append(net)
     try:
         with open(OMR_CONFIG_FILE) as f:
@@ -193,6 +220,35 @@ def _connected_users():
             if isinstance(c, dict) and isinstance(c.get('user'), str)}
 
 
+def _mqvpn_info():
+    """(MQVPN user names, its tun interface), from server.json."""
+    try:
+        with open(MQVPN_FILE) as f:
+            mqvpn = json.load(f)
+        names = {u['name'] for u in mqvpn.get('users', []) if isinstance(u, dict) and isinstance(u.get('name'), str)}
+        tun = mqvpn.get('tun_name') or 'mqvpn0'
+    except (OSError, ValueError, AttributeError, TypeError):
+        return set(), 'mqvpn0'
+    # checked: it ends up in ip route and nft
+    return names, tun if isinstance(tun, str) and _IFACE_RE.fullmatch(tun) else 'mqvpn0'
+
+
+def _prefixes(cfg):
+    """{routed prefix: username}. Checked here: they end up in BIRD, nft and
+    ip route, and a prefix with host bits set routed none of its own."""
+    out = {}
+    for user, ips in (cfg.get('routers') or {}).items():
+        with contextlib.suppress(TypeError, KeyError, ValueError, AttributeError):
+            out[str(ipaddress.IPv4Network(ips['prefix4']))] = user
+    return out
+
+
+def router_prefixes(username):
+    """{'ipv4': prefix} routed to *username* (omradmin: its /config, and its
+    MQVPN user_routes), {} without one."""
+    return {'ipv4': p for p, user in _prefixes(_read_cfg()).items() if user == username}
+
+
 def active_routes(cfg, connected, inner):
     """{public ip: inner addresses} of the connected routers' public IPs
     that have inner addresses of their family."""
@@ -207,13 +263,16 @@ _STATIC = {'ipv4': ('omr_routers', 32), 'ipv6': ('omr_routers6', 128)}
 _NFT = {'ipv4': 'ip', 'ipv6': 'ip6'}
 
 
-def render_bird(cfg, active):
+def render_bird(cfg, active, prefixes=()):
+    """*prefixes*: the routed prefixes to announce (their router connected)."""
     lines = ['# Generated by omr-admin (omr_bgp.py): overwritten on every change']
     for fam, (proto, plen) in _STATIC.items():
         # blackhole: the route only carries the announcement, nft table
         # omr_bgp forwards the traffic (even with a kernel protocol exporting it)
         lines += ['', 'protocol static %s {' % proto, '\t%s;' % fam]
         lines += ['\troute %s/%d blackhole;' % (pub, plen) for pub in sorted(active) if _family(pub) == fam]
+        if fam == 'ipv4':
+            lines += ['\troute %s blackhole;' % p for p in sorted(prefixes)]
         lines.append('}')
     for n in cfg.get('neighbors', []):
         fam = _family(n['address'])
@@ -244,16 +303,76 @@ def render_nft(active):
             + snat + '\t}\n}\n')
 
 
-def _apply(bird, nft):
-    """True once both are live. The NAT is applied whatever BIRD does (it
+def render_forward(prefixes, tun):
+    """*prefixes*: every routed prefix assigned, let through to *tun*."""
+    # The routed prefixes go to the router as they are: only inet omr's
+    # forward chain can let them in (an accept here, in another table, did
+    # not stop its trailing reject). It jumps to bgp_forward
+    # (nftables/omr.nft); "add chain" creates it on an older ruleset, which
+    # has no jump yet. A public prefix is never in the VPS's masquerade
+    # (private and VPN sources only): no NAT exemption needed.
+    fwd = 'add chain inet omr bgp_forward\nflush chain inet omr bgp_forward\n'
+    if prefixes:
+        fwd += 'add rule inet omr bgp_forward ip daddr { %s } oifname "%s" accept comment "omr_bgp"\n' % (
+            ', '.join(sorted(prefixes)), tun)
+    return fwd
+
+
+def _nft(script):
+    r = subprocess.run(['nft', '-f', '-'], input=script, capture_output=True, text=True, timeout=30, check=False)
+    if r.returncode != 0:
+        LOG.warning("omr_bgp: nft failed: %s", (r.stderr or '').strip())
+    return r.returncode == 0
+
+
+def _apply(bird, nft, routes=((), 'mqvpn0')):
+    """True once all are live. The NAT is applied whatever BIRD does (it
     serves a pool routed to the VPS without BGP): a config BIRD refused, or
     BIRD stopped, kept every DNAT as it was."""
     ok = _apply_bird(bird)
-    r = subprocess.run(['nft', '-f', '-'], input=nft, capture_output=True, text=True, timeout=30, check=False)
-    if r.returncode != 0:
-        LOG.warning("omr_bgp: nft failed: %s", (r.stderr or '').strip())
+    if not _nft(nft):
         return False
+    # On its own: in the NAT's transaction, a VPS without table inet omr (its
+    # base ruleset not loaded) lost the NAT too. Without a prefix there is
+    # nothing to let in, its failure is not one.
+    if not _nft(render_forward(*routes)) and routes[0]:
+        ok = False
+    return _apply_routes(*routes) and ok
+
+
+def _kernel_routes():
+    """{prefix: device} of omr_bgp's kernel routes, None if unreadable."""
+    r = subprocess.run(['ip', '-4', 'route', 'show', 'proto', ROUTE_PROTO],
+                       capture_output=True, text=True, timeout=10, check=False)
+    if r.returncode != 0:
+        return None
+    return {w[0]: w[2] for w in (line.split() for line in (r.stdout or '').splitlines())
+            if len(w) >= 3 and w[1] == 'dev'}
+
+
+def _apply_routes(prefixes, tun, have=None):
+    """The routed prefixes' kernel routes to the MQVPN tun; those of a
+    prefix taken back deleted. omr-service routes only the LANs omr-admin
+    knows, and mqvpn none."""
+    if have is None:
+        have = _kernel_routes()
+    if have is None:
+        LOG.warning("omr_bgp: ip route show failed")
+        return False
+    ok = True
+    for p in sorted(set(have) - set(prefixes)):
+        ok &= _ip_route('del', p, 'proto', ROUTE_PROTO)
+    for p in prefixes:
+        if have.get(p) != tun:
+            ok &= _ip_route('replace', p, 'dev', tun, 'proto', ROUTE_PROTO)
     return ok
+
+
+def _ip_route(*args):
+    r = subprocess.run(['ip', 'route', *args], capture_output=True, text=True, timeout=10, check=False)
+    if r.returncode != 0:
+        LOG.warning("omr_bgp: ip route %s failed: %s", ' '.join(args), (r.stderr or '').strip())
+    return r.returncode == 0
 
 
 def _apply_bird(bird):
@@ -311,19 +430,35 @@ def sync_once():
         connected = set()
     else:
         _mqvpn_failures = 0
-    cfg = _read_cfg()
-    active = active_routes(cfg, connected, _inner_addresses())
-    wanted = (render_bird(cfg, active), render_nft(active))
+    try:
+        cfg = _load_cfg()
+    except (FileNotFoundError, ValueError) as e:
+        # Read as empty, a typo of a hand edit withdrew every router's IP
+        LOG.warning("omr_bgp: %s not read (%s), what is live is kept", BGP_FILE, e)
+        return
+    prefixes = _prefixes(cfg)
+    active = active_routes(cfg, connected, _inner_addresses(prefixes))
+    tun = _mqvpn_info()[1]
+    # Announced while connected; routed and let in while assigned (with no
+    # session, mqvpn has nowhere to send it and drops it)
+    announced = sorted(p for p, user in prefixes.items() if user in connected)
+    routes = (tuple(sorted(prefixes)), tun)
+    wanted = (render_bird(cfg, active, announced), render_nft(active), routes)
     # nftables.service restarts omr-admin on a ruleset reload (its drop-in),
     # so _applied is reset whenever the table was flushed
     if wanted == _applied:
+        if routes[0]:
+            # mqvpn restarted: its new tun came without the routes
+            have = _kernel_routes()
+            if have is not None and have != dict.fromkeys(routes[0], tun):
+                _apply_routes(*routes, have=have)
         return
     if _failed is not None and _failed[0] == wanted and _failed[1] > 0:
         _failed = (wanted, _failed[1] - 1)
         return
     if _apply(*wanted):
         _applied, _failed = wanted, None
-        LOG.info("omr_bgp: %d route(s) announced", len(active))
+        LOG.info("omr_bgp: %d route(s) announced", len(active) + len(announced))
     else:
         # nft may be live with it all the same: going back to _applied
         # was skipped, and the DNAT it had stayed removed
@@ -357,8 +492,8 @@ def stop():
 
 
 def purge_user(username: str, family: Optional[str] = None) -> None:
-    """Take back *username*'s public IP of *family* ('ipv4', 'ipv6'), both
-    without one."""
+    """Take back *username*'s public IP of *family* ('ipv4', 'ipv6') or its
+    routed prefix ('prefix4'), all of them without one."""
     if not os.path.isfile(BGP_FILE):
         return
     with _cfg_lock():
@@ -401,6 +536,16 @@ class BgpRouterRemove(BaseModel):
     family: Optional[Literal[4, 6]] = None
 
 
+class BgpPrefix(BaseModel):
+    username: str
+    prefix: Optional[str] = None
+    prefixlen: Optional[int] = Field(None, ge=PREFIX4_MIN, le=PREFIX4_MAX)
+
+
+class BgpPrefixRemove(BaseModel):
+    username: str
+
+
 def _ip(value):
     """ip_address(*value*), without an IPv6 scope: '%' and any text after
     it, newlines included, went as is into BIRD's config and nft's, and
@@ -415,10 +560,17 @@ def _in_pools(addr, pools):
     return any(addr in ipaddress.ip_network(p) for p in pools)
 
 
-def create_router(get_current_active_user, User, mqvpn_status, vps_addresses) -> APIRouter:
-    global _mqvpn_status, _vps_addresses
+def _assigned_in_pools(value, pools):
+    """True if a router's address or prefix *value* is inside *pools*."""
+    net = ipaddress.ip_network(value)   # an address: its /32 or /128
+    return any(net.version == pool.version and net.subnet_of(pool) for pool in map(ipaddress.ip_network, pools))
+
+
+def create_router(get_current_active_user, User, mqvpn_status, vps_addresses, sync_routes=None) -> APIRouter:
+    global _mqvpn_status, _vps_addresses, _sync_routes
     _mqvpn_status = mqvpn_status
     _vps_addresses = vps_addresses
+    _sync_routes = sync_routes
     router = APIRouter()
 
     def _admin(user, route):
@@ -437,11 +589,14 @@ def create_router(get_current_active_user, User, mqvpn_status, vps_addresses) ->
         connected = _connected_users()
         inner = _inner_addresses()
         active = active_routes(cfg, connected or set(), inner)
+        prefixes = _prefixes(cfg)
         routers = [{'username': user, 'ipv4': ips.get('ipv4'), 'ipv6': ips.get('ipv6'),
+                    'prefix4': ips.get('prefix4'),
                     'fixed_ip': inner.get(user, {}).get('ipv4', [None])[0],
                     'ipv6_endpoint': inner.get(user, {}).get('ipv6', [None])[0],
                     'connected': (user in connected) if connected is not None else None,
-                    'announced': sorted(pub for pub in ips.values() if pub in active)}
+                    'announced': sorted(pub for pub in ips.values() if pub in active or
+                                        (prefixes.get(pub) == user and user in (connected or ())))}
                    for user, ips in sorted(cfg.get('routers', {}).items())]
         bird = None
         if shutil.which('birdc'):
@@ -478,8 +633,17 @@ def create_router(get_current_active_user, User, mqvpn_status, vps_addresses) ->
         if any(ipaddress.ip_network(p).prefixlen == 0 for p in pools):
             return _error('Invalid pool', 'bgp')
         with _cfg_lock():
-            cfg = _read_cfg()
-            if any(not _in_pools(ipaddress.ip_address(pub), pools)
+            try:
+                cfg = _load_cfg()
+            except FileNotFoundError:
+                cfg = {}
+            except ValueError as e:
+                # The routers' addresses in it are lost to the new one: kept
+                # aside to be put back by hand
+                LOG.warning("omr_bgp: %s is broken (%s), kept as %s.broken", BGP_FILE, e, BGP_FILE)
+                os.replace(BGP_FILE, BGP_FILE + '.broken')
+                cfg = {}
+            if any(not _assigned_in_pools(pub, pools)
                    for ips in cfg.get('routers', {}).values() for pub in ips.values()):
                 return _error('A router public IP is out of the new pools', 'bgp')
             cfg.update(local_as=params.local_as, neighbors=neighbors, pools=pools)
@@ -507,6 +671,8 @@ def create_router(get_current_active_user, User, mqvpn_status, vps_addresses) ->
             pools = cfg.get('pools', [])
             routers = cfg.setdefault('routers', {})
             used = {pub for user, ips in routers.items() if user != params.username for pub in ips.values()}
+            # a routed prefix's address: DNATed to one router, routed to another
+            routed = [ipaddress.ip_network(p) for p in _prefixes(cfg)]
             # the VPS's own address: its DNAT sent SSH, this API and MQVPN
             # itself to the router, whose session then dropped
             vps = {str(ipaddress.ip_address(a)) for a in _vps_addresses()}
@@ -515,11 +681,14 @@ def create_router(get_current_active_user, User, mqvpn_status, vps_addresses) ->
                     return _error('public_ip is out of the pools', 'bgp/router')
                 if str(addr) in used:
                     return _error('public_ip already used by another router', 'bgp/router')
+                if any(addr in n for n in routed):
+                    return _error('public_ip is in a routed prefix', 'bgp/router')
                 if str(addr) in vps:
                     return _error('public_ip is an address of the VPS', 'bgp/router')
             else:
                 addr = next((a for p in pools if ipaddress.ip_network(p).version == version
-                             for a in ipaddress.ip_network(p).hosts() if str(a) not in used | vps), None)
+                             for a in ipaddress.ip_network(p).hosts()
+                             if str(a) not in used | vps and not any(a in n for n in routed)), None)
                 if addr is None:
                     return _error('No free address in the pools', 'bgp/router')
             routers.setdefault(params.username, {})[fam] = str(addr)
@@ -530,7 +699,63 @@ def create_router(get_current_active_user, User, mqvpn_status, vps_addresses) ->
     def remove_bgp_router(params: BgpRouterRemove, current_user: User = Depends(get_current_active_user)):
         if (refused := _admin(current_user, 'bgp/router/remove')):
             return refused
-        purge_user(params.username, params.family and 'ipv%d' % params.family)
+        # without a family both addresses, not the routed prefix (/bgp/prefix/remove)
+        for family in (params.family,) if params.family else (4, 6):
+            purge_user(params.username, 'ipv%d' % family)
         return {'result': 'done', 'route': 'bgp/router/remove'}
+
+    @router.post('/bgp/prefix', summary="Route a public IPv4 prefix of the pools to a router, without NAT")
+    def set_bgp_prefix(params: BgpPrefix, current_user: User = Depends(get_current_active_user)):
+        if (refused := _admin(current_user, 'bgp/prefix')):
+            return refused
+        net = None
+        if params.prefix:
+            try:
+                # strict: a prefix with host bits set
+                net = ipaddress.IPv4Network(params.prefix)
+            except ValueError:
+                return _error('Invalid prefix', 'bgp/prefix')
+            if not PREFIX4_MIN <= net.prefixlen <= PREFIX4_MAX:
+                return _error('Prefix length must be /%d to /%d' % (PREFIX4_MIN, PREFIX4_MAX), 'bgp/prefix')
+        if params.username not in _mqvpn_info()[0]:
+            # routed to its MQVPN session, announced while it has one
+            return _error('User has no MQVPN account', 'bgp/prefix')
+        with _cfg_lock():
+            cfg = _read_cfg()
+            pools = [n for n in map(ipaddress.ip_network, cfg.get('pools', [])) if n.version == 4]
+            routers = cfg.setdefault('routers', {})
+            others = [ipaddress.ip_network(p) for p, user in _prefixes(cfg).items() if user != params.username]
+            # any router's 1:1 address, its own included: DNATed, not routed
+            singles = [ipaddress.ip_address(ips['ipv4']) for ips in routers.values() if ips.get('ipv4')]
+            vps = [a for a in map(ipaddress.ip_address, _vps_addresses()) if a.version == 4]
+
+            def free(n):
+                return not any(n.overlaps(o) for o in others) and not any(a in n for a in singles + vps)
+            if net:
+                if not any(net.subnet_of(p) for p in pools):
+                    return _error('prefix is out of the pools', 'bgp/prefix')
+                if not free(net):
+                    return _error('prefix overlaps another router\'s prefix or public IP, or the VPS', 'bgp/prefix')
+            else:
+                plen = params.prefixlen or 29
+                net = next((n for p in pools if p.prefixlen <= plen
+                            for n in p.subnets(new_prefix=plen) if free(n)), None)
+                if net is None:
+                    return _error('No free prefix of that length in the pools', 'bgp/prefix')
+            routers.setdefault(params.username, {})['prefix4'] = str(net)
+            _write_cfg(cfg)
+        # out of the lock: omradmin's takes its config lock
+        if _sync_routes:
+            _sync_routes(params.username)
+        return {'result': 'done', 'route': 'bgp/prefix', 'prefix': str(net)}
+
+    @router.post('/bgp/prefix/remove', summary="Take a router's routed prefix back")
+    def remove_bgp_prefix(params: BgpPrefixRemove, current_user: User = Depends(get_current_active_user)):
+        if (refused := _admin(current_user, 'bgp/prefix/remove')):
+            return refused
+        purge_user(params.username, 'prefix4')
+        if _sync_routes:
+            _sync_routes(params.username)
+        return {'result': 'done', 'route': 'bgp/prefix/remove'}
 
     return router

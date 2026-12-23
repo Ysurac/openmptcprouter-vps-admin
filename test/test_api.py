@@ -493,6 +493,20 @@ class TestConfigWritePermissions:
         assert bak.exists(), "installer's .bak must not be rotated away"
         assert len(list(tmp_path.glob("omr-admin-config.json.[0-9]*"))) == 10
 
+    @pytest.mark.real_env
+    def test_rotation_keeps_one_backup_a_day(self, tmp_path):
+        # a few routers syncing replaced the ten in minutes
+        import time
+        noon = time.mktime(time.localtime()[:3] + (12, 0, 0, 0, 0, -1))
+        for day in range(9):
+            for i in range(12):
+                f = tmp_path / f"cfg.{day}-{i:02d}"
+                f.write_text("{}")
+                os.utime(f, (noon - day * 86400 + i,) * 2)
+        omr_admin.delete_oldest_files(str(tmp_path / "cfg.*"), daily=7)
+        left = {f.name for f in tmp_path.glob("cfg.*")}
+        assert left == {f"cfg.{day}-00" for day in range(7)} | {f"cfg.0-{i:02d}" for i in range(2, 12)}
+
 
 class TestStartupConfigRecovery:
     """Startup must tolerate a trailing comma and recover from a backup
@@ -3865,7 +3879,7 @@ class TestWan:
             config["users"][0]["openmptcprouter"]["wanips"] = ["203.0.113.1", "2001:db8::1"]
             r = user_client.post("/wan", json={"ips": "203.0.113.1\n2001:db8::1\n"})
         assert r.json()["result"] == "done"
-        assert acl.getvalue() == "[white_list]\n203.0.113.1\n2001:db8::1\n"
+        assert acl.getvalue() == "[white_list]\n203.0.113.1\n2001:db8::1\n" + omr_admin.SS_ACL_BLOCK
 
     def test_acl_lists_every_users_wan_ips(self, user_client):
         # local.acl is every user's: a router's /wan no longer drops the
@@ -3884,7 +3898,7 @@ class TestWan:
             r = user_client.post("/wan", json={"ips": "203.0.113.1"})
         assert r.json()["result"] == "done"
         modif.assert_called_once_with("openmptcprouter", {"wanips": ["203.0.113.1"]})
-        assert acl.getvalue() == "[white_list]\n203.0.113.1\n198.51.100.7\n"
+        assert acl.getvalue() == "[white_list]\n203.0.113.1\n198.51.100.7\n" + omr_admin.SS_ACL_BLOCK
 
     def test_acl_injection_refused(self, user_client):
         # local.acl is shared by every user of the VPS.

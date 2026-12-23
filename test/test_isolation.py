@@ -10,6 +10,8 @@ import base64
 import io
 import ipaddress
 import json
+import uuid
+import socket
 import os
 from datetime import datetime, timedelta
 from unittest.mock import MagicMock, patch
@@ -174,6 +176,22 @@ class TestShadowsocksPorts:
         manager = written["/etc/shadowsocks-libev/manager.json"]
         assert manager["method"] == "aes-256-gcm" and manager["port_key"]["65101"] == "newkey"
         modif.assert_called_with("openmptcprouter", {"shadowsocks_port": 65101})
+
+    @pytest.mark.parametrize("ipv6, extra, expected", [
+        ("", {}, ("0.0.0.0", None, None)),
+        ("2001:db8::1", {}, (("[::0]", "0.0.0.0"), None, None)),
+        ("2001:db8::1", {"obfs": True, "obfs_plugin": "v2ray", "obfs_type": "tls"},
+         ("::0", "/usr/local/bin/v2ray-plugin", "server;tls;host=vps.example")),
+        ("", {"obfs": True, "obfs_plugin": "obfs", "obfs_type": "http"},
+         ("0.0.0.0", "/usr/local/bin/obfs-server", "obfs=http;mptcp;fast-open;t=400")),
+    ])
+    def test_listen_address_and_plugin(self, user_client, ipv6, extra, expected):
+        with patch("omr_admin._iface_global_addr", return_value=ipv6), \
+             patch("omr_admin._vps_hostname", return_value="vps.example"):
+            body, written, _ = self._post(user_client, 65101, **extra)
+        assert body["result"] == "done"
+        manager = written["/etc/shadowsocks-libev/manager.json"]
+        assert (manager["server"], manager.get("plugin"), manager.get("plugin_opts")) == expected
 
     def test_port_conf_entry_of_another_userid_refused(self):
         data = {"port_conf": {"65300": {"key": "k", "userid": 7}}}
@@ -1192,6 +1210,15 @@ class TestLanNetworks:
             r = other_client.post("/lan", json={"lanips": lans})
         assert r.json()["reason"] == "Too many lanips" and not modif.called
 
+    @pytest.mark.parametrize("lan,ok", [("10.114.0.1/24", False), ("10.114.0.0/16", False), ("172.31.1.1/32", False),
+                                        ("10.115.0.1/24", True)])
+    def test_network_of_the_vps_refused(self, user_client, lan, ok):
+        # its private network or gateway, routed to the router by omr-service
+        nets = {ipaddress.ip_network("10.114.0.0/20"), ipaddress.ip_network("172.31.1.1/32")}
+        with patch("omr_admin._vps_networks", return_value=nets), patch("omr_admin.modif_config_user") as modif:
+            r = user_client.post("/lan", json={"lanips": [lan]})
+        assert (r.json()["result"] == "done") is ok is modif.called, r.json()
+
     def test_lan_of_another_router_refused_with_client2client(self, user_client):
         config = _config()
         config["client2client"] = True
@@ -1582,3 +1609,66 @@ class TestTemplatePasswords:
         with patch.object(omr_admin.LOG, "warning") as warning:
             omr_admin.warn_template_passwords(json.loads(self._config("MySecretKey")))
         assert sorted(call.args[1] for call in warning.call_args_list) == ["admin", "openmptcprouter"]
+
+
+# ---------------------------------------------------------------------------
+# The VPS's own networks and ss-manager's socket
+# ---------------------------------------------------------------------------
+
+_real_vps_networks = omr_admin._vps_networks   # conftest patches it in every test
+
+
+def test_vps_networks():
+    import netifaces
+    v4, v6 = netifaces.AF_INET, netifaces.AF_INET6
+    interfaces = {
+        "lo": {v4: [{"addr": "127.0.0.1", "netmask": "255.0.0.0"}]},
+        "eth0": {v4: [{"addr": "203.0.113.5", "netmask": "255.255.255.255"}],
+                 v6: [{"addr": "fd12:3456::5%eth0", "netmask": "ffff:ffff:ffff:ffff::/64"}]},
+        "eth1": {v4: [{"addr": "10.114.0.2", "netmask": "255.255.240.0"}]},
+        "tun0": {v4: [{"addr": "192.168.77.1", "netmask": "255.255.255.0"}]},     # a router's, not the VPS's
+        "br-vxlan100": {v4: [{"addr": "192.168.100.2", "netmask": "255.255.255.0"}]},
+    }
+
+    def _open(path, *a, **k):
+        if path == "/etc/resolv.conf":
+            return io.StringIO("# nameserver 10.9.9.9\nnameserver 10.118.0.3\nnameserver\nsearch x\n")
+        raise FileNotFoundError(path)
+
+    with patch("omr_admin.netifaces.interfaces", return_value=list(interfaces)), \
+         patch("omr_admin.netifaces.ifaddresses", side_effect=interfaces.get), \
+         patch("omr_admin.netifaces.gateways", return_value={"default": {v4: ("172.31.1.1", "eth0")}}), \
+         patch("builtins.open", side_effect=_open):
+        nets = _real_vps_networks()
+    assert {str(n) for n in nets} == {"203.0.113.5/32", "fd12:3456::/64", "10.114.0.0/20", "172.31.1.1/32",
+                                      "10.118.0.3/32"}
+
+
+def test_ula_of_the_vps_refused_not_a_part_of_its_public_prefix():
+    config = _config()
+    user = MagicMock(userid=0, username="openmptcprouter")
+    nets = {ipaddress.ip_network("fd12:3456::/64"), ipaddress.ip_network("2a01:e0a:1234::/56")}
+    with patch("omr_admin._vps_networks", return_value=nets), patch("omr_admin._vps_ipv6_addresses", return_value=set()):
+        assert omr_admin._vpnips_ula_error(config, user, "fd12:3456::/48")["reason"] == "Invalid ula"
+        assert omr_admin._vpnips_ula_error(config, user, "fd99::/48") is None
+        assert omr_admin._vpnips_ula_error(config, user, "2a01:e0a:1234:1::/64") is None
+
+
+@pytest.mark.real_env
+def test_ss_manager_unix_socket(tmp_path):
+    # 127.0.0.1:8839/udp was in reach of every Shadowsocks user
+    path = str(tmp_path / "m.sock")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as server, patch("omr_admin.SS_MANAGER_SOCK", path):
+        server.bind(path)
+        client = omr_admin._ss_manager_send("ping")
+        data, address = server.recvfrom(100)
+        server.sendto(b"stat: {}", address)
+        assert (data, client.recv(100)) == (b"ping", b"stat: {}")
+        client.close()
+
+
+def test_proxy_ids_are_random():
+    # uuid1: the time and the MAC address, guessed from another user's
+    with patch("os.path.isfile", return_value=False), patch("shutil.which", return_value=None):
+        assert uuid.UUID(omr_admin._v2ray_add_user_locked("someone", "", 0)).version == 4
+        assert uuid.UUID(omr_admin._xray_add_user_locked("someone", "", "")).version == 4

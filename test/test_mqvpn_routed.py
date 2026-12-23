@@ -152,3 +152,73 @@ def test_client2client_lan_shared_in_group_only(mqvpn, group, result):
     with patch.object(omr_admin, "_is_server_admin", lambda u: False):
         res = omr_admin.lan(lanconfig=omr_admin.Lanips(lanips=["192.168.50.1/24"]), current_user=_user("ha2"))
     assert res["result"] == result
+
+
+class _BgpStub:
+    """omr_bgp with ha1 given the public prefix 203.0.113.8/29."""
+    @staticmethod
+    def router_prefixes(username):
+        return {"ipv4": "203.0.113.8/29"} if username == "ha1" else {}
+
+
+def test_bgp_prefix_kept_with_routed_lans(mqvpn, monkeypatch):
+    # set_user_routes replaces a user's whole list: /mqvpn_routed wiped
+    # omr_bgp's prefix, and omr_bgp the routed LAN
+    state, calls = mqvpn
+    monkeypatch.setattr(omr_admin, "_omr_bgp_router", _BgpStub)
+    del state["config"]["users"][0]["wide"]
+    assert _routed("ha1")["result"] == "done"
+    assert calls[-1] == {"cmd": "set_user_routes", "name": "ha1", "routes": ["192.168.50.0/24", "203.0.113.8/29"]}
+    assert _routed("ha1", enabled=False)["result"] == "done"
+    assert calls[-1] == {"cmd": "set_user_routes", "name": "ha1", "routes": ["203.0.113.8/29"]}
+    assert state["server"]["user_routes"] == [{"user": "ha1", "prefix": "203.0.113.8/29"}]
+    # omr_bgp's hook: the prefix alone, or with the routed LAN
+    omr_admin._mqvpn_bgp_routes_sync("ha1")
+    assert calls[-1]["routes"] == ["203.0.113.8/29"]
+    state["config"]["users"][0]["ha1"]["mqvpn_routed"] = True
+    omr_admin._mqvpn_bgp_routes_sync("ha1")
+    assert calls[-1]["routes"] == ["192.168.50.0/24", "203.0.113.8/29"]
+    # access cut (suspended): left alone
+    n = len(calls)
+    state["config"]["users"][0]["ha1"]["access_suspended"] = True
+    omr_admin._mqvpn_bgp_routes_sync("ha1")
+    assert len(calls) == n
+
+
+def test_bgp_hook_keeps_a_lan_routed_meanwhile(mqvpn, monkeypatch):
+    # /mqvpn_routed of the other worker, between the hook's read of the LANs
+    # and its write: its route was replaced by the list of before. Held off
+    # by the config lock, it can only come first.
+    state, calls = mqvpn
+    held = []
+    read = omr_admin.read_omr_config
+    monkeypatch.setattr(omr_admin, "read_omr_config",
+                        lambda: held.append(getattr(omr_admin._omr_config_lock_state, "depth", 0)) or read())
+    monkeypatch.setattr(omr_admin, "_omr_bgp_router", _BgpStub)
+    omr_admin._mqvpn_bgp_routes_sync("ha1")
+    assert held and all(held)
+    del held[:]
+    state["config"]["users"][0]["ha1"]["mqvpn_routed"] = True
+    omr_admin.mqvpn_routed_resync("ha1")
+    assert held and all(held)
+
+
+def test_resync_does_not_wait_for_a_wedged_mqvpn(mqvpn, monkeypatch):
+    # 5 s per routed user, before the API answers
+    state, calls = mqvpn
+    users = state["config"]["users"][0]
+    users.clear()
+    for i in range(1, 11):
+        users[f"r{i}"] = {"userid": i, "lanips": [f"192.168.{i}.1/24"], "mqvpn_routed": True}
+    now = [0.0]
+
+    def wedged(cmd):
+        calls.append(cmd)
+        now[0] += 5
+        return {"ok": False, "error": "timeout"}
+    monkeypatch.setattr(omr_admin, "mqvpn_api", wedged)
+    with patch("omr_admin.time.monotonic", lambda: now[0]):
+        omr_admin.mqvpn_routed_resync()
+    assert len(calls) == 4
+    # all of them from mqvpn's next start
+    assert len(state["server"]["user_routes"]) == 10

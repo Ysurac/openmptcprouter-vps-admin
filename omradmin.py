@@ -6,6 +6,7 @@
 # See /LICENSE for more information.
 #
 
+import fnmatch
 import json
 import base64
 import binascii
@@ -387,9 +388,10 @@ def _iface_global_addr(iface, family):
     match = re.search(pattern, out)
     return match.group(1) if match else ''
 
-def delete_oldest_files(path, keep = 10, match=None):
+def delete_oldest_files(path, keep = 10, match=None, daily=0):
     """Remove all but the *keep* newest files of glob *path* (of those whose
-    name *match* accepts, when given)."""
+    name *match* accepts, when given), and the first one of each of the last
+    *daily* days that have some."""
     files = glob.glob(path)
     if match is not None:
         files = [fname for fname in files if match(os.path.basename(fname))]
@@ -399,11 +401,14 @@ def delete_oldest_files(path, keep = 10, match=None):
         with contextlib.suppress(FileNotFoundError):
             fileData[fname] = os.stat(fname).st_mtime
     sorted_files = sorted(fileData.items(), key = itemgetter(1))
-    if len(sorted_files) > keep:
-        delete = len(sorted_files) - keep
-        for x in range(0, delete):
+    first_of_day = {}
+    for fname, mtime in sorted_files:
+        first_of_day.setdefault(time.strftime('%Y%m%d', time.localtime(mtime)), fname)
+    kept = set(list(first_of_day.values())[-daily:]) if daily else set()
+    for fname, _ in sorted_files[:-keep]:
+        if fname not in kept:
             with contextlib.suppress(FileNotFoundError):
-                os.remove(sorted_files[x][0])
+                os.remove(fname)
 
 def backup_config():
     # Not to the second: the writes of one /add_user, within a second,
@@ -423,7 +428,9 @@ def backup_config():
     # installer's pre-upgrade `omr-admin-config.json.bak`, or this -- which
     # runs on every config change, so its `.<epoch>` backups are always the
     # newest -- would evict that recovery copy within ten writes.
-    delete_oldest_files(OMR_CONFIG_FILE + '.[0-9]*')
+    # One of each day too: a few routers syncing replaced the ten in minutes,
+    # and a mistake seen the next day had no copy from before it.
+    delete_oldest_files(OMR_CONFIG_FILE + '.[0-9]*', daily=7)
 
 def _config_if_usable(path):
     """Parse *path* the way the runtime reader does (tolerating a trailing
@@ -748,11 +755,24 @@ def get_bytes_openvpn(user):
     return { 'downlinkBytes': 0, 'uplinkBytes': 0 }
 
 
+SS_MANAGER_SOCK = '/run/shadowsocks-libev/manager.sock'
+
+def _ss_manager_send(command):
+    """Send *command* to ss-manager, return the socket its answer comes to.
+    Its unix socket, 127.0.0.1:8839/udp with an older omr-server only: any
+    Shadowsocks user reached that one through its own ss-server."""
+    if os.path.exists(SS_MANAGER_SOCK):
+        ss_socket, address = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM), SS_MANAGER_SOCK
+        ss_socket.bind('')  # an abstract address, without one ss-manager can't answer
+    else:
+        ss_socket, address = socket.socket(socket.AF_INET, socket.SOCK_DGRAM), ("127.0.0.1", 8839)
+    ss_socket.settimeout(1)
+    ss_socket.sendto(command.encode(), address)
+    return ss_socket
+
 def get_bytes_ss(port):
     try:
-        ss_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        ss_socket.settimeout(1)
-        ss_socket.sendto('ping'.encode(), ("127.0.0.1", 8839))
+        ss_socket = _ss_manager_send('ping')
         # one datagram, the stats of every port: 1024 bytes cut it at about
         # 50 ports, and the truncated JSON made /status answer 500
         ss_recv = ss_socket.recv(65535)
@@ -1288,14 +1308,11 @@ def _add_ss_user_locked(port, key, userid, ip):
             data['port_conf'][str(port)] = {'key': key, 'userid': userid}
     _atomic_write_json('/etc/shadowsocks-libev/manager.json', data)
     try:
-        ss_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         # json.dumps: a '"' in the key would have changed the command.
         command = {'server_port': int(port) if str(port).isdigit() else port, 'key': key}
         if ip != '':
             command['local_addr'] = ip
-        data = 'add: ' + json.dumps(command)
-        ss_socket.settimeout(1)
-        ss_socket.sendto(data.encode(), ("127.0.0.1", 8839))
+        _ss_manager_send('add: ' + json.dumps(command))
     except socket.timeout as err:
         LOG.debug("Shadowsocks add timeout (" + str(err) + ")")
     except socket.error as err:
@@ -1320,10 +1337,7 @@ def _remove_ss_user_locked(port):
         data['port_conf'].pop(str(port), None)
     _atomic_write_json('/etc/shadowsocks-libev/manager.json', data)
     try:
-        ss_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        data = 'remove: {"server_port": ' + str(port) + '}'
-        ss_socket.settimeout(1)
-        ss_socket.sendto(data.encode(), ("127.0.0.1", 8839))
+        _ss_manager_send('remove: {"server_port": ' + str(port) + '}')
     except socket.timeout as err:
         LOG.debug("Shadowsocks remove timeout (" + str(err) + ")")
     except socket.error as err:
@@ -1452,9 +1466,27 @@ def v2ray_add_user(user, v2rayuuid='', restart=1):
     with _omr_config_lock(exclusive=True):
         return _v2ray_add_user_locked(user, v2rayuuid, restart)
 
+# The inbounds holding the users: {tag: (their list in settings, the field of
+# their name)}
+_V2RAY_USER_LISTS = {
+    'omrin-tunnel': ('clients', 'email'),
+    'omrin-vmess-tunnel': ('clients', 'email'),
+    'omrin-trojan-tunnel': ('clients', 'email'),
+    'omrin-socks-tunnel': ('accounts', 'user'),
+}
+
+def _v2ray_drop_from_inbound(inbound, user):
+    """Remove *user* from *inbound*; its user list, None if it has none."""
+    if inbound.get('tag') not in _V2RAY_USER_LISTS:
+        return None
+    key, name = _V2RAY_USER_LISTS[inbound['tag']]
+    settings = inbound.setdefault('settings', {})
+    settings[key] = [u for u in settings.get(key, []) if u.get(name) != user]
+    return settings[key]
+
 def _v2ray_add_user_locked(user, v2rayuuid, restart):
     if v2rayuuid == '':
-        v2rayuuid = str(uuid.uuid1())
+        v2rayuuid = str(uuid.uuid4())
     if not shutil.which('v2ray') and not os.path.isfile('/usr/bin/v2ray'):
         return v2rayuuid
     if not os.path.isfile('/etc/v2ray/v2ray-server.json'):
@@ -1462,28 +1494,19 @@ def _v2ray_add_user_locked(user, v2rayuuid, restart):
     initial_md5 = hashlib.md5(file_as_bytes('/etc/v2ray/v2ray-server.json')).hexdigest()
     with open('/etc/v2ray/v2ray-server.json') as f:
         data = json.load(f)
-        for inbounds in data['inbounds']:
-            custominbounds = {"inbounds": []}
-            if inbounds['tag'] == 'omrin-tunnel':
-                inbounds['settings']['clients'].append({'id': v2rayuuid, 'level': 0, 'alterId': 0, 'email': user})
-                #os.system("xray api rmi --server=127.0.0.1:65080 omrin-tunnel")
-                custominbounds['inbounds'].append(inbounds)
-                _v2ray_api_adi(custominbounds)
-            if inbounds['tag'] == 'omrin-vmess-tunnel':
-                inbounds['settings']['clients'].append({'id': v2rayuuid, 'level': 0, 'alterId': 0, 'email': user})
-                #os.system("v2ray api rmi --server=127.0.0.1:65080 omrin-vmess-tunnel")
-                custominbounds['inbounds'].append(inbounds)
-                _v2ray_api_adi(custominbounds)
-            if inbounds['tag'] == 'omrin-trojan-tunnel':
-                inbounds['settings']['clients'].append({'password': v2rayuuid, 'email': user})
-                #os.system("v2ray api rmi --server=127.0.0.1:65080 omrin-trojan-tunnel")
-                custominbounds['inbounds'].append(inbounds)
-                _v2ray_api_adi(custominbounds)
-            if inbounds['tag'] == 'omrin-socks-tunnel':
-                inbounds['settings']['accounts'].append({'pass': v2rayuuid, 'user': user})
-                #os.system("v2ray api rmi --server=127.0.0.1:65080 omrin-socks-tunnel")
-                custominbounds['inbounds'].append(inbounds)
-                _v2ray_api_adi(custominbounds)
+    entries = {
+        'omrin-tunnel': {'id': v2rayuuid, 'level': 0, 'alterId': 0, 'email': user},
+        'omrin-vmess-tunnel': {'id': v2rayuuid, 'level': 0, 'alterId': 0, 'email': user},
+        'omrin-trojan-tunnel': {'password': v2rayuuid, 'email': user},
+        'omrin-socks-tunnel': {'pass': v2rayuuid, 'user': user},
+    }
+    for inbound in data['inbounds']:
+        # Replaced, not added once more: a user a failed removal left was
+        # listed twice
+        users = _v2ray_drop_from_inbound(inbound, user)
+        if users is not None:
+            users.append(entries[inbound['tag']])
+            _v2ray_api_adi({'inbounds': [inbound]})
     _atomic_write_json('/etc/v2ray/v2ray-server.json', data)
     final_md5 = hashlib.md5(file_as_bytes('/etc/v2ray/v2ray-server.json')).hexdigest()
     if initial_md5 != final_md5:
@@ -1561,7 +1584,7 @@ def xray_add_user(user,xrayuuid='',ukeyss2022=''):
 
 def _xray_add_user_locked(user,xrayuuid, ukeyss2022):
     if xrayuuid == '':
-        xrayuuid = str(uuid.uuid1())
+        xrayuuid = str(uuid.uuid4())
     if ukeyss2022 == '':
         ukeyss2022 = base64.urlsafe_b64encode(secrets.token_hex(16).encode()).decode('utf-8')
     if not shutil.which('xray') and not os.path.isfile('/usr/bin/xray'):
@@ -1612,27 +1635,12 @@ def _v2ray_del_user_locked(user, restart):
         return
     with open('/etc/v2ray/v2ray-server.json') as f:
         data = json.load(f)
-        # The content, not the file: a file written with another layout was
-        # rewritten, and v2ray restarted for every user, for a user it never had.
-        initial = copy.deepcopy(data)
-        _proxy_drop_user('v2ray', data, user)
-        for inbounds in data['inbounds']:
-            if inbounds['tag'] == 'omrin-tunnel':
-                for v2rayuser in list(inbounds['settings']['clients']):
-                    if v2rayuser['email'] == user:
-                        inbounds['settings']['clients'].remove(v2rayuser)
-            if inbounds['tag'] == 'omrin-vmess-tunnel':
-                for v2rayuser in list(inbounds['settings']['clients']):
-                    if v2rayuser['email'] == user:
-                        inbounds['settings']['clients'].remove(v2rayuser)
-            if inbounds['tag'] == 'omrin-trojan-tunnel':
-                for v2rayuser in list(inbounds['settings']['clients']):
-                    if v2rayuser['email'] == user:
-                        inbounds['settings']['clients'].remove(v2rayuser)
-            if inbounds['tag'] == 'omrin-socks-tunnel':
-                for v2rayuser in list(inbounds['settings']['accounts']):
-                    if v2rayuser['user'] == user:
-                        inbounds['settings']['accounts'].remove(v2rayuser)
+    # The content, not the file: a file written with another layout was
+    # rewritten, and v2ray restarted for every user, for a user it never had.
+    initial = copy.deepcopy(data)
+    _proxy_drop_user('v2ray', data, user)
+    for inbound in data['inbounds']:
+        _v2ray_drop_from_inbound(inbound, user)
     if data == initial:
         return
     _atomic_write_json('/etc/v2ray/v2ray-server.json', data)
@@ -1767,6 +1775,46 @@ def _vps_ipv6_addresses():
             except ValueError:
                 continue
     return addrs
+
+def _vps_networks():
+    """The VPS's own networks, IPv4 and IPv6: those of its interfaces but
+    the tunnels', its default gateways and its DNS servers. Routed to a
+    router, they cut the VPS off from them."""
+    nets = set()
+    def add(addr, mask=None):
+        try:
+            ip = ipaddress.ip_address(str(addr).split('%')[0])
+            # netifaces gives an IPv6 netmask as ffff:ffff::/32 or ffff:ffff::
+            bits = bin(int(ipaddress.ip_address(mask.split('/')[0]))).count('1') if mask else ip.max_prefixlen
+            nets.add(ipaddress.ip_network((ip, bits), strict=False))
+        except ValueError:
+            pass
+    for intf in netifaces.interfaces():
+        if intf == 'lo' or any(fnmatch.fnmatchcase(intf, pattern)
+                               for pattern in NFT_VPN_IFACES + NFT_VPNCL_IFACES + ('br-vx*',)):
+            continue
+        try:
+            addresses = netifaces.ifaddresses(intf)
+        except (ValueError, OSError):
+            continue  # an interface gone while listed
+        for family in (netifaces.AF_INET, netifaces.AF_INET6):
+            for info in addresses.get(family, []):
+                add(info.get('addr', ''), info.get('netmask'))
+    for gateway in netifaces.gateways().get('default', {}).values():
+        add(gateway[0])
+    # systemd-resolved's own file: resolv.conf only has its 127.0.0.53
+    for path in ('/etc/resolv.conf', '/run/systemd/resolve/resolv.conf'):
+        try:
+            with open(path) as f:
+                for line in f:
+                    if line.startswith('nameserver') and len(line.split()) > 1:
+                        add(line.split()[1])
+        except OSError:
+            continue
+    return nets
+
+def _overlaps_any(net, others):
+    return any(net.version == other.version and net.overlaps(other) for other in others)
 
 def _vps_public_ipv4s():
     """(interface, address, netmask) of each public IPv4 address of the VPS.
@@ -2041,7 +2089,7 @@ def add_gre_tunnels(only_user=None):
                             ss_added = ss_added or added
                     xray_user = str(udata.get('username', user)) + gre_intf
                     if os.path.isfile(xray_file) and not (tunnel.get('xray') or {}).get('uuid'):
-                        xrayuuid = str(uuid.uuid1())
+                        xrayuuid = str(uuid.uuid4())
                         ukeyss2022 = base64.urlsafe_b64encode(secrets.token_hex(16).encode()).decode('utf-8')
                         xray_del_user(xray_user)
                         xray_add_user(xray_user, xrayuuid, ukeyss2022)
@@ -2051,7 +2099,7 @@ def add_gre_tunnels(only_user=None):
                         tunnel['xray']['email'] = xray_user
                     if os.path.isfile(v2ray_file) and not (tunnel.get('v2ray') or {}).get('uuid'):
                         # Same user name: one v2ray-server.json, one xray-server.json
-                        v2rayuuid = str(uuid.uuid1())
+                        v2rayuuid = str(uuid.uuid4())
                         v2ray_del_user(xray_user, restart=0)
                         v2ray_add_user(xray_user, v2rayuuid, restart=0)
                         tunnel['v2ray'] = {'uuid': v2rayuuid, 'email': xray_user}
@@ -2250,6 +2298,19 @@ def _mqvpn_listen_port():
     except (OSError, ValueError, AttributeError):
         return None
 
+def _mqvpn_api_add_user(username, key, fixed_ip):
+    """add_user on the running mqvpn, without *fixed_ip* if it refuses it.
+    (its reply, the fixed IP it took or None)."""
+    add_cmd = {'cmd': 'add_user', 'name': username, 'key': key}
+    if fixed_ip:
+        api_result = mqvpn_api(dict(add_cmd, fixed_ip=fixed_ip))
+        if api_result.get('error') != 'fixed_ip invalid or unavailable':
+            return api_result, fixed_ip
+        # Live for a client that reported no address: added without one, as
+        # before mqvpn_auto_fixed_ip
+        LOG.warning("MQVPN refused fixed IP %s for %s, added without one", log_safe(fixed_ip), log_safe(username))
+    return mqvpn_api(add_cmd), None
+
 def _add_mqvpn_locked(username, fixed_ip):
     try:
         mqvpn_config = _mqvpn_server_cfg()
@@ -2258,17 +2319,7 @@ def _add_mqvpn_locked(username, fixed_ip):
             mqvpn_user_key = secrets.token_urlsafe(32)
             if fixed_ip is None and _mqvpn_auto_fixed_ip_enabled():
                 fixed_ip = _mqvpn_pick_fixed_ip(mqvpn_config, username)
-            add_cmd = {'cmd': 'add_user', 'name': username, 'key': mqvpn_user_key}
-            if fixed_ip:
-                add_cmd['fixed_ip'] = fixed_ip
-            api_result = mqvpn_api(add_cmd)
-            if fixed_ip and api_result.get('error') == 'fixed_ip invalid or unavailable':
-                # Live for a client that reported no address: added without
-                # one, as before mqvpn_auto_fixed_ip
-                LOG.warning("MQVPN refused fixed IP %s for %s, added without one", fixed_ip, log_safe(username))
-                fixed_ip = None
-                del add_cmd['fixed_ip']
-                api_result = mqvpn_api(add_cmd)
+            api_result, fixed_ip = _mqvpn_api_add_user(username, mqvpn_user_key, fixed_ip)
             if not api_result.get('ok'):
                 # the user is still persisted below, but the running daemon
                 # will reject this client until it learns the key via the
@@ -4476,7 +4527,8 @@ try:
     import omr_bgp
     # _mqvpn_status is defined further down: looked up at call time
     app.include_router(omr_bgp.create_router(get_current_active_user, User, lambda: _mqvpn_status(),
-                                             lambda: _vps_ipv4_addresses() | {str(a) for a in _vps_ipv6_addresses()}))
+                                             lambda: _vps_ipv4_addresses() | {str(a) for a in _vps_ipv6_addresses()},
+                                             lambda name: _mqvpn_bgp_routes_sync(name)))
     _omr_bgp_router = omr_bgp
     LOG.info("omr_bgp module loaded")
 except ImportError:
@@ -5453,7 +5505,7 @@ def config(userid: Optional[int] = Query(None), username: Optional[str] = Query(
 
     shorewall_redirect = "enable" if omr_config_data.get('bulk_redirect_v4') else "disable"
     LOG.debug('Get config: done')
-    return {'vps': {'kernel': vps_kernel, 'machine': vps_machine, 'omr_version': vps_omr_version, 'loadavg': vps_loadavg, 'uptime': vps_uptime, 'aes': vps_aes}, 'lan': {'ips': lanips}, 'shadowsocks': {'traffic': ss_traffic, 'key': shadowsocks_key, 'port': shadowsocks_port, 'method': shadowsocks_method, 'fast_open': shadowsocks_fast_open, 'reuse_port': shadowsocks_reuse_port, 'no_delay': shadowsocks_no_delay, 'mptcp': shadowsocks_mptcp, 'ebpf': shadowsocks_ebpf, 'obfs': shadowsocks_obfs, 'obfs_plugin': shadowsocks_obfs_plugin, 'obfs_type': shadowsocks_obfs_type}, 'glorytun': {'key': glorytun_key, 'udp': {'host_ip': glorytun_udp_host_ip, 'client_ip': glorytun_udp_client_ip}, 'tcp': {'host_ip': glorytun_tcp_host_ip, 'client_ip': glorytun_tcp_client_ip}, 'port': glorytun_port, 'chacha': glorytun_chacha}, 'dsvpn': {'key': dsvpn_key, 'host_ip': dsvpn_host_ip, 'client_ip': dsvpn_client_ip, 'port': dsvpn_port}, 'openvpn': {'key': openvpn_key, 'client_key': openvpn_client_key, 'client_crt': openvpn_client_crt, 'client_ca': openvpn_client_ca, 'host_ip': openvpn_host_ip, 'client_ip': openvpn_client_ip, 'port': openvpn_port, 'cipher': openvpn_cipher},'wireguard': {'key': wireguard_key, 'host_ip': wireguard_host_ip, 'port': wireguard_port, 'psk': True, 'client_key': wireguard_client_key, 'client_ip': wireguard_client_ip, 'client_port': wireguard_client_port}, 'amneziawg': amneziawg, 'mlvpn': {'key': mlvpn_key, 'host_ip': mlvpn_host_ip, 'client_ip': mlvpn_client_ip,'timeout': mlvpn_timeout,'reorder_buffer_size': mlvpn_reorder_buffer_size,'loss_tolerence': mlvpn_loss_tolerence,'cleartext_data': mlvpn_cleartext_data}, 'mqvpn': {'key': mqvpn_key, 'host_ip': mqvpn_host_ip, 'client_ip': mqvpn_client_ip, 'fixed_ip': mqvpn_fixed_ip, 'routed': mqvpn_routed, 'port': mqvpn_port, 'scheduler': mqvpn_scheduler, 'fec_enable': mqvpn_fec_enable, 'fec_scheme': mqvpn_fec_scheme, 'reinjection_control': mqvpn_reinjection_control, 'reinjection_mode': mqvpn_reinjection_mode, 'cc': mqvpn_cc, 'path_mtu': mqvpn_path_mtu, 'pmtud': mqvpn_pmtud, 'tun_offload': mqvpn_tun_offload, 'tun_gro': mqvpn_tun_gro, 'reorder': mqvpn_reorder, 'reorder_rules': mqvpn_reorder_rules, 'pinned_pubkey': mqvpn_pinned_pubkey}, 'shorewall': {'redirect_ports': shorewall_redirect}, 'mptcp': {'enabled': mptcp_enabled, 'checksum': mptcp_checksum, 'path_manager': mptcp_path_manager, 'scheduler': mptcp_scheduler, 'syn_retries': mptcp_syn_retries, 'version': mptcp_version, 'close_timeout': mptcp_close_timeout, 'pm_type': mptcp_pm_type, 'stale_loss_cnt': mptcp_stale_loss_cnt, 'syn_retrans_before_tcp_fallback': mptcp_syn_retrans_before_tcp_fallback, 'bbr_loss_thresh': read_proc(_BBR_LOSS_THRESH)}, 'network': {'congestion_control': congestion_control, 'ipv6_network': ipv6_network, 'ipv6': ipv6_addr, 'ipv4': ipv4_addr, 'domain': vps_domain, 'internet': internet}, 'vpn': {'available': available_vpn, 'current': vpn, 'remoteip': vpn_remote_ip, 'localip': vpn_local_ip, 'rx': vpn_traffic_rx, 'tx': vpn_traffic_tx}, 'iperf': {'user': 'openmptcprouter', 'password': 'openmptcprouter', 'key': iperf3_key}, 'pihole': {'state': pihole}, 'user': {'name': username, 'permission': user_permissions}, 'ip6in4': {'localip': localip6, 'remoteip': remoteip6, 'ula': ula}, 'vxlan': get_vxlan_config(username, userid, omr_config_data), 'client2client': {'enabled': client2client, 'lanips': alllanips}, 'gre_tunnel': {'enabled': gre_tunnel, 'config': gre_tunnel_conf}, 'v2ray': {'enabled': v2ray, 'config': v2ray_conf, 'tx': v2ray_tx, 'rx': v2ray_rx},'xray': {'enabled': xray, 'config': xray_conf, 'tx': xray_tx, 'rx': xray_rx},'shadowsocks_go': {'enabled': shadowsocks_go, 'config': shadowsocks_go_conf,'tx': ss_go_tx, 'rx': ss_go_rx}, 'proxy': {'available': available_proxy, 'current': proxy}, 'softethervpn': {'enabled': softether, 'port': softether_port, 'password': softether_password, 'cipher': softether_cipher, 'host_ip': softether_host_ip, 'client_ip': softether_client_ip},'localvpn': localvpn}
+    return {'vps': {'kernel': vps_kernel, 'machine': vps_machine, 'omr_version': vps_omr_version, 'loadavg': vps_loadavg, 'uptime': vps_uptime, 'aes': vps_aes}, 'lan': {'ips': lanips}, 'shadowsocks': {'traffic': ss_traffic, 'key': shadowsocks_key, 'port': shadowsocks_port, 'method': shadowsocks_method, 'fast_open': shadowsocks_fast_open, 'reuse_port': shadowsocks_reuse_port, 'no_delay': shadowsocks_no_delay, 'mptcp': shadowsocks_mptcp, 'ebpf': shadowsocks_ebpf, 'obfs': shadowsocks_obfs, 'obfs_plugin': shadowsocks_obfs_plugin, 'obfs_type': shadowsocks_obfs_type}, 'glorytun': {'key': glorytun_key, 'udp': {'host_ip': glorytun_udp_host_ip, 'client_ip': glorytun_udp_client_ip}, 'tcp': {'host_ip': glorytun_tcp_host_ip, 'client_ip': glorytun_tcp_client_ip}, 'port': glorytun_port, 'chacha': glorytun_chacha}, 'dsvpn': {'key': dsvpn_key, 'host_ip': dsvpn_host_ip, 'client_ip': dsvpn_client_ip, 'port': dsvpn_port}, 'openvpn': {'key': openvpn_key, 'client_key': openvpn_client_key, 'client_crt': openvpn_client_crt, 'client_ca': openvpn_client_ca, 'host_ip': openvpn_host_ip, 'client_ip': openvpn_client_ip, 'port': openvpn_port, 'cipher': openvpn_cipher},'wireguard': {'key': wireguard_key, 'host_ip': wireguard_host_ip, 'port': wireguard_port, 'psk': True, 'client_key': wireguard_client_key, 'client_ip': wireguard_client_ip, 'client_port': wireguard_client_port}, 'amneziawg': amneziawg, 'mlvpn': {'key': mlvpn_key, 'host_ip': mlvpn_host_ip, 'client_ip': mlvpn_client_ip,'timeout': mlvpn_timeout,'reorder_buffer_size': mlvpn_reorder_buffer_size,'loss_tolerence': mlvpn_loss_tolerence,'cleartext_data': mlvpn_cleartext_data}, 'mqvpn': {'key': mqvpn_key, 'host_ip': mqvpn_host_ip, 'client_ip': mqvpn_client_ip, 'fixed_ip': mqvpn_fixed_ip, 'routed': mqvpn_routed, 'port': mqvpn_port, 'scheduler': mqvpn_scheduler, 'fec_enable': mqvpn_fec_enable, 'fec_scheme': mqvpn_fec_scheme, 'reinjection_control': mqvpn_reinjection_control, 'reinjection_mode': mqvpn_reinjection_mode, 'cc': mqvpn_cc, 'path_mtu': mqvpn_path_mtu, 'pmtud': mqvpn_pmtud, 'tun_offload': mqvpn_tun_offload, 'tun_gro': mqvpn_tun_gro, 'reorder': mqvpn_reorder, 'reorder_rules': mqvpn_reorder_rules, 'pinned_pubkey': mqvpn_pinned_pubkey}, 'bgp_prefix': _omr_bgp_router.router_prefixes(username) if _omr_bgp_router else {}, 'shorewall': {'redirect_ports': shorewall_redirect}, 'mptcp': {'enabled': mptcp_enabled, 'checksum': mptcp_checksum, 'path_manager': mptcp_path_manager, 'scheduler': mptcp_scheduler, 'syn_retries': mptcp_syn_retries, 'version': mptcp_version, 'close_timeout': mptcp_close_timeout, 'pm_type': mptcp_pm_type, 'stale_loss_cnt': mptcp_stale_loss_cnt, 'syn_retrans_before_tcp_fallback': mptcp_syn_retrans_before_tcp_fallback, 'bbr_loss_thresh': read_proc(_BBR_LOSS_THRESH)}, 'network': {'congestion_control': congestion_control, 'ipv6_network': ipv6_network, 'ipv6': ipv6_addr, 'ipv4': ipv4_addr, 'domain': vps_domain, 'internet': internet}, 'vpn': {'available': available_vpn, 'current': vpn, 'remoteip': vpn_remote_ip, 'localip': vpn_local_ip, 'rx': vpn_traffic_rx, 'tx': vpn_traffic_tx}, 'iperf': {'user': 'openmptcprouter', 'password': 'openmptcprouter', 'key': iperf3_key}, 'pihole': {'state': pihole}, 'user': {'name': username, 'permission': user_permissions}, 'ip6in4': {'localip': localip6, 'remoteip': remoteip6, 'ula': ula}, 'vxlan': get_vxlan_config(username, userid, omr_config_data), 'client2client': {'enabled': client2client, 'lanips': alllanips}, 'gre_tunnel': {'enabled': gre_tunnel, 'config': gre_tunnel_conf}, 'v2ray': {'enabled': v2ray, 'config': v2ray_conf, 'tx': v2ray_tx, 'rx': v2ray_rx},'xray': {'enabled': xray, 'config': xray_conf, 'tx': xray_tx, 'rx': xray_rx},'shadowsocks_go': {'enabled': shadowsocks_go, 'config': shadowsocks_go_conf,'tx': ss_go_tx, 'rx': ss_go_rx}, 'proxy': {'available': available_proxy, 'current': proxy}, 'softethervpn': {'enabled': softether, 'port': softether_port, 'password': softether_password, 'cipher': softether_cipher, 'host_ip': softether_host_ip, 'client_ip': softether_client_ip},'localvpn': localvpn}
 
 # Set shadowsocks config
 class OBFSPLUGIN(str, Enum):
@@ -5518,11 +5570,9 @@ def _shadowsocks_port_error(data, user, port):
     return None
 
 def _ss_manager_command(command):
-    """Send one command to ss-manager's UDP control socket."""
+    """Send one command to ss-manager's control socket."""
     try:
-        ss_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        ss_socket.settimeout(1)
-        ss_socket.sendto(command.encode(), ("127.0.0.1", 8839))
+        _ss_manager_send(command)
     except socket.timeout as err:
         LOG.debug("Shadowsocks manager timeout (" + str(err) + ")")
     except socket.error as err:
@@ -5638,88 +5688,30 @@ def _shadowsocks_locked(params, current_user):
     #ipv4_addr = os.popen('wget -4 -qO- -T 2 http://ip.openmptcprouter.com').read().rstrip()
     vps_domain = _vps_hostname(omr_config_data)
 
-    if 'port_key' in data:
-        if ipv6_network == '':
-            if obfs:
-                if obfs_plugin == "v2ray":
-                    if obfs_type == "tls":
-                        if vps_domain == '':
-                            shadowsocks_config = {'server': '0.0.0.0', 'port_key': portkey, 'local_port': 1081, 'mode': 'tcp_and_udp', 'timeout': timeout, 'method': method, 'verbose': verbose, 'ipv6_first': True, 'prefer_ipv6': prefer_ipv6, 'fast_open': fast_open, 'no_delay': no_delay, 'reuse_port': reuse_port, 'mptcp': mptcp, 'ebpf': ebpf, 'acl': '/etc/shadowsocks-libev/local.acl', 'plugin': '/usr/local/bin/v2ray-plugin', 'plugin_opts': 'server;tls'}
-                        else:
-                            shadowsocks_config = {'server': '0.0.0.0', 'port_key': portkey, 'local_port': 1081, 'mode': 'tcp_and_udp', 'timeout': timeout, 'method': method, 'verbose': verbose, 'ipv6_first': True, 'prefer_ipv6': prefer_ipv6, 'fast_open': fast_open, 'no_delay': no_delay, 'reuse_port': reuse_port, 'mptcp': mptcp, 'ebpf': ebpf, 'acl': '/etc/shadowsocks-libev/local.acl', 'plugin': '/usr/local/bin/v2ray-plugin', 'plugin_opts': 'server;tls;host=' + vps_domain}
-                    else:
-                        shadowsocks_config = {'server': '0.0.0.0', 'port_key': portkey, 'local_port': 1081, 'mode': 'tcp_and_udp', 'timeout': timeout, 'method': method, 'verbose': verbose, 'ipv6_first': True, 'prefer_ipv6': prefer_ipv6, 'fast_open': fast_open, 'no_delay': no_delay, 'reuse_port': reuse_port, 'mptcp': mptcp, 'ebpf': ebpf, 'acl': '/etc/shadowsocks-libev/local.acl', 'plugin': '/usr/local/bin/v2ray-plugin', 'plugin_opts': 'server'}
-                else:
-                    if obfs_type == 'tls':
-                        if vps_domain == '':
-                            shadowsocks_config = {'server': '0.0.0.0', 'port_key': portkey, 'local_port': 1081, 'mode': 'tcp_and_udp', 'timeout': timeout, 'method': method, 'verbose': verbose, 'ipv6_first': True, 'prefer_ipv6': prefer_ipv6, 'fast_open': fast_open, 'no_delay': no_delay, 'reuse_port': reuse_port, 'mptcp': mptcp, 'ebpf': ebpf, 'acl': '/etc/shadowsocks-libev/local.acl', 'plugin': '/usr/local/bin/obfs-server', 'plugin_opts': 'obfs=tls;mptcp;fast-open;t=400'}
-                        else:
-                            shadowsocks_config = {'server': '0.0.0.0', 'port_key': portkey, 'local_port': 1081, 'mode': 'tcp_and_udp', 'timeout': timeout, 'method': method, 'verbose': verbose, 'ipv6_first': True, 'prefer_ipv6': prefer_ipv6, 'fast_open': fast_open, 'no_delay': no_delay, 'reuse_port': reuse_port, 'mptcp': mptcp, 'ebpf': ebpf, 'acl': '/etc/shadowsocks-libev/local.acl', 'plugin': '/usr/local/bin/obfs-server', 'plugin_opts': 'obfs=tls;mptcp;fast-open;t=400;host=' + vps_domain}
-                    else:
-                        shadowsocks_config = {'server': '0.0.0.0', 'port_key': portkey, 'local_port': 1081, 'mode': 'tcp_and_udp', 'timeout': timeout, 'method': method, 'verbose': verbose, 'ipv6_first': True, 'prefer_ipv6': prefer_ipv6, 'fast_open': fast_open, 'no_delay': no_delay, 'reuse_port': reuse_port, 'mptcp': mptcp, 'ebpf': ebpf, 'acl': '/etc/shadowsocks-libev/local.acl', 'plugin': '/usr/local/bin/obfs-server', 'plugin_opts': 'obfs=http;mptcp;fast-open;t=400'}
-            else:
-                shadowsocks_config = {'server': '0.0.0.0', 'port_key': portkey, 'local_port': 1081, 'mode': 'tcp_and_udp', 'timeout': timeout, 'method': method, 'verbose': verbose, 'ipv6_first': True, 'prefer_ipv6': prefer_ipv6, 'fast_open': fast_open, 'no_delay': no_delay, 'reuse_port': reuse_port, 'mptcp': mptcp, 'ebpf': ebpf, 'acl': '/etc/shadowsocks-libev/local.acl'}
-        else:
-            if obfs:
-                if obfs_plugin == "v2ray":
-                    if obfs_type == "tls":
-                        if vps_domain == '':
-                            shadowsocks_config = {'server': '::0', 'port_key': portkey, 'local_port': 1081, 'mode': 'tcp_and_udp', 'timeout': timeout, 'method': method, 'verbose': verbose, 'ipv6_first': True, 'prefer_ipv6': prefer_ipv6, 'fast_open': fast_open, 'no_delay': no_delay, 'reuse_port': reuse_port, 'mptcp': mptcp, 'ebpf': ebpf, 'acl': '/etc/shadowsocks-libev/local.acl', 'plugin': '/usr/local/bin/v2ray-plugin', 'plugin_opts': 'server;tls'}
-                        else:
-                            shadowsocks_config = {'server': '::0', 'port_key': portkey, 'local_port': 1081, 'mode': 'tcp_and_udp', 'timeout': timeout, 'method': method, 'verbose': verbose, 'ipv6_first': True, 'prefer_ipv6': prefer_ipv6, 'fast_open': fast_open, 'no_delay': no_delay, 'reuse_port': reuse_port, 'mptcp': mptcp, 'ebpf': ebpf, 'acl': '/etc/shadowsocks-libev/local.acl', 'plugin': '/usr/local/bin/v2ray-plugin', 'plugin_opts': 'server;tls;host=' + vps_domain}
-                    else:
-                        shadowsocks_config = {'server': '::0', 'port_key': portkey, 'local_port': 1081, 'mode': 'tcp_and_udp', 'timeout': timeout, 'method': method, 'verbose': verbose, 'ipv6_first': True, 'prefer_ipv6': prefer_ipv6, 'fast_open': fast_open, 'no_delay': no_delay, 'reuse_port': reuse_port, 'mptcp': mptcp, 'ebpf': ebpf, 'acl': '/etc/shadowsocks-libev/local.acl', 'plugin': '/usr/local/bin/v2ray-plugin', 'plugin_opts': 'server'}
-                else:
-                    if obfs_type == 'tls':
-                        if vps_domain == '':
-                            shadowsocks_config = {'server': ('[::0]', '0.0.0.0'), 'port_key': portkey, 'local_port': 1081, 'mode': 'tcp_and_udp', 'timeout': timeout, 'method': method, 'verbose': verbose, 'ipv6_first': True, 'prefer_ipv6': prefer_ipv6, 'fast_open': fast_open, 'no_delay': no_delay, 'reuse_port': reuse_port, 'mptcp': mptcp, 'ebpf': ebpf, 'acl': '/etc/shadowsocks-libev/local.acl', 'plugin': '/usr/local/bin/obfs-server', 'plugin_opts': 'obfs=tls;mptcp;fast-open;t=400'}
-                        else:
-                            shadowsocks_config = {'server': ('[::0]', '0.0.0.0'), 'port_key': portkey, 'local_port': 1081, 'mode': 'tcp_and_udp', 'timeout': timeout, 'method': method, 'verbose': verbose, 'ipv6_first': True, 'prefer_ipv6': prefer_ipv6, 'fast_open': fast_open, 'no_delay': no_delay, 'reuse_port': reuse_port, 'mptcp': mptcp, 'ebpf': ebpf, 'acl': '/etc/shadowsocks-libev/local.acl', 'plugin': '/usr/local/bin/obfs-server', 'plugin_opts': 'obfs=tls;mptcp;fast-open;t=400;host=' + vps_domain}
-                    else:
-                        shadowsocks_config = {'server': ('[::0]', '0.0.0.0'), 'port_key': portkey, 'local_port': 1081, 'mode': 'tcp_and_udp', 'timeout': timeout, 'method': method, 'verbose': verbose, 'ipv6_first': True, 'prefer_ipv6': prefer_ipv6, 'fast_open': fast_open, 'no_delay': no_delay, 'reuse_port': reuse_port, 'mptcp': mptcp, 'ebpf': ebpf, 'acl': '/etc/shadowsocks-libev/local.acl', 'plugin': '/usr/local/bin/obfs-server', 'plugin_opts': 'obfs=http;mptcp;fast-open;t=400'}
-            else:
-                shadowsocks_config = {'server': ('[::0]', '0.0.0.0'), 'port_key': portkey, 'local_port': 1081, 'mode': 'tcp_and_udp', 'timeout': timeout, 'method': method, 'verbose': verbose, 'ipv6_first': True, 'prefer_ipv6': prefer_ipv6, 'fast_open': fast_open, 'no_delay': no_delay, 'reuse_port': reuse_port, 'mptcp': mptcp, 'ebpf': ebpf, 'acl': '/etc/shadowsocks-libev/local.acl'}
+    plugin = {}
+    if obfs and obfs_plugin == "v2ray":
+        plugin = {'plugin': '/usr/local/bin/v2ray-plugin',
+                  'plugin_opts': 'server;tls' if obfs_type == 'tls' else 'server'}
+    elif obfs:
+        plugin = {'plugin': '/usr/local/bin/obfs-server',
+                  'plugin_opts': 'obfs=' + ('tls' if obfs_type == 'tls' else 'http') + ';mptcp;fast-open;t=400'}
+    if plugin and obfs_type == 'tls' and vps_domain:
+        plugin['plugin_opts'] += ';host=' + vps_domain
+    if ipv6_network == '':
+        server = '0.0.0.0'
+    elif obfs and obfs_plugin == "v2ray":
+        server = '::0'
     else:
-        if ipv6_network == '':
-            if obfs:
-                if obfs_plugin == "v2ray":
-                    if obfs_type == "tls":
-                        if vps_domain == '':
-                            shadowsocks_config = {'server': '0.0.0.0', 'port_conf': portconf, 'local_port': 1081, 'mode': 'tcp_and_udp', 'timeout': timeout, 'method': method, 'verbose': verbose, 'ipv6_first': True, 'prefer_ipv6': prefer_ipv6, 'fast_open': fast_open, 'no_delay': no_delay, 'reuse_port': reuse_port, 'mptcp': mptcp, 'ebpf': ebpf, 'acl': '/etc/shadowsocks-libev/local.acl', 'plugin': '/usr/local/bin/v2ray-plugin', 'plugin_opts': 'server;tls'}
-                        else:
-                            shadowsocks_config = {'server': '0.0.0.0', 'port_conf': portconf, 'local_port': 1081, 'mode': 'tcp_and_udp', 'timeout': timeout, 'method': method, 'verbose': verbose, 'ipv6_first': True, 'prefer_ipv6': prefer_ipv6, 'fast_open': fast_open, 'no_delay': no_delay, 'reuse_port': reuse_port, 'mptcp': mptcp, 'ebpf': ebpf, 'acl': '/etc/shadowsocks-libev/local.acl', 'plugin': '/usr/local/bin/v2ray-plugin', 'plugin_opts': 'server;tls;host=' + vps_domain}
-                    else:
-                        shadowsocks_config = {'server': '0.0.0.0', 'port_conf': portconf, 'local_port': 1081, 'mode': 'tcp_and_udp', 'timeout': timeout, 'method': method, 'verbose': verbose, 'ipv6_first': True, 'prefer_ipv6': prefer_ipv6, 'fast_open': fast_open, 'no_delay': no_delay, 'reuse_port': reuse_port, 'mptcp': mptcp, 'ebpf': ebpf, 'acl': '/etc/shadowsocks-libev/local.acl', 'plugin': '/usr/local/bin/v2ray-plugin', 'plugin_opts': 'server'}
-                else:
-                    if obfs_type == 'tls':
-                        if vps_domain == '':
-                            shadowsocks_config = {'server': '0.0.0.0', 'port_conf': portconf, 'local_port': 1081, 'mode': 'tcp_and_udp', 'timeout': timeout, 'method': method, 'verbose': verbose, 'ipv6_first': True, 'prefer_ipv6': prefer_ipv6, 'fast_open': fast_open, 'no_delay': no_delay, 'reuse_port': reuse_port, 'mptcp': mptcp, 'ebpf': ebpf, 'acl': '/etc/shadowsocks-libev/local.acl', 'plugin': '/usr/local/bin/obfs-server', 'plugin_opts': 'obfs=tls;mptcp;fast-open;t=400'}
-                        else:
-                            shadowsocks_config = {'server': '0.0.0.0', 'port_conf': portconf, 'local_port': 1081, 'mode': 'tcp_and_udp', 'timeout': timeout, 'method': method, 'verbose': verbose, 'ipv6_first': True, 'prefer_ipv6': prefer_ipv6, 'fast_open': fast_open, 'no_delay': no_delay, 'reuse_port': reuse_port, 'mptcp': mptcp, 'ebpf': ebpf, 'acl': '/etc/shadowsocks-libev/local.acl', 'plugin': '/usr/local/bin/obfs-server', 'plugin_opts': 'obfs=tls;mptcp;fast-open;t=400;host=' + vps_domain}
-                    else:
-                        shadowsocks_config = {'server': '0.0.0.0', 'port_conf': portconf, 'local_port': 1081, 'mode': 'tcp_and_udp', 'timeout': timeout, 'method': method, 'verbose': verbose, 'ipv6_first': True, 'prefer_ipv6': prefer_ipv6, 'fast_open': fast_open, 'no_delay': no_delay, 'reuse_port': reuse_port, 'mptcp': mptcp, 'ebpf': ebpf, 'acl': '/etc/shadowsocks-libev/local.acl', 'plugin': '/usr/local/bin/obfs-server', 'plugin_opts': 'obfs=http;mptcp;fast-open;t=400'}
-            else:
-                shadowsocks_config = {'server': '0.0.0.0', 'port_conf': portconf, 'local_port': 1081, 'mode': 'tcp_and_udp', 'timeout': timeout, 'method': method, 'verbose': verbose, 'ipv6_first': True, 'prefer_ipv6': prefer_ipv6, 'fast_open': fast_open, 'no_delay': no_delay, 'reuse_port': reuse_port, 'mptcp': mptcp, 'ebpf': ebpf, 'acl': '/etc/shadowsocks-libev/local.acl'}
-        else:
-            if obfs:
-                if obfs_plugin == "v2ray":
-                    if obfs_type == "tls":
-                        if vps_domain == '':
-                            shadowsocks_config = {'server': '::0', 'port_conf': portconf, 'local_port': 1081, 'mode': 'tcp_and_udp', 'timeout': timeout, 'method': method, 'verbose': verbose, 'ipv6_first': True, 'prefer_ipv6': prefer_ipv6, 'fast_open': fast_open, 'no_delay': no_delay, 'reuse_port': reuse_port, 'mptcp': mptcp, 'ebpf': ebpf, 'acl': '/etc/shadowsocks-libev/local.acl', 'plugin': '/usr/local/bin/v2ray-plugin', 'plugin_opts': 'server;tls'}
-                        else:
-                            shadowsocks_config = {'server': '::0', 'port_conf': portconf, 'local_port': 1081, 'mode': 'tcp_and_udp', 'timeout': timeout, 'method': method, 'verbose': verbose, 'ipv6_first': True, 'prefer_ipv6': prefer_ipv6, 'fast_open': fast_open, 'no_delay': no_delay, 'reuse_port': reuse_port, 'mptcp': mptcp, 'ebpf': ebpf, 'acl': '/etc/shadowsocks-libev/local.acl', 'plugin': '/usr/local/bin/v2ray-plugin', 'plugin_opts': 'server;tls;host=' + vps_domain}
-                    else:
-                        shadowsocks_config = {'server': '::0', 'port_conf': portconf, 'local_port': 1081, 'mode': 'tcp_and_udp', 'timeout': timeout, 'method': method, 'verbose': verbose, 'ipv6_first': True, 'prefer_ipv6': prefer_ipv6, 'fast_open': fast_open, 'no_delay': no_delay, 'reuse_port': reuse_port, 'mptcp': mptcp, 'ebpf': ebpf, 'acl': '/etc/shadowsocks-libev/local.acl', 'plugin': '/usr/local/bin/v2ray-plugin', 'plugin_opts': 'server'}
-                else:
-                    if obfs_type == 'tls':
-                        if vps_domain == '':
-                            shadowsocks_config = {'server': ('[::0]', '0.0.0.0'), 'port_conf': portconf, 'local_port': 1081, 'mode': 'tcp_and_udp', 'timeout': timeout, 'method': method, 'verbose': verbose, 'ipv6_first': True, 'prefer_ipv6': prefer_ipv6, 'fast_open': fast_open, 'no_delay': no_delay, 'reuse_port': reuse_port, 'mptcp': mptcp, 'ebpf': ebpf, 'acl': '/etc/shadowsocks-libev/local.acl', 'plugin': '/usr/local/bin/obfs-server', 'plugin_opts': 'obfs=tls;mptcp;fast-open;t=400'}
-                        else:
-                            shadowsocks_config = {'server': ('[::0]', '0.0.0.0'), 'port_conf': portconf, 'local_port': 1081, 'mode': 'tcp_and_udp', 'timeout': timeout, 'method': method, 'verbose': verbose, 'ipv6_first': True, 'prefer_ipv6': prefer_ipv6, 'fast_open': fast_open, 'no_delay': no_delay, 'reuse_port': reuse_port, 'mptcp': mptcp, 'ebpf': ebpf, 'acl': '/etc/shadowsocks-libev/local.acl', 'plugin': '/usr/local/bin/obfs-server', 'plugin_opts': 'obfs=tls;mptcp;fast-open;t=400;host=' + vps_domain}
-                    else:
-                        shadowsocks_config = {'server': ('[::0]', '0.0.0.0'), 'port_conf': portconf, 'local_port': 1081, 'mode': 'tcp_and_udp', 'timeout': timeout, 'method': method, 'verbose': verbose, 'ipv6_first': True, 'prefer_ipv6': prefer_ipv6, 'fast_open': fast_open, 'no_delay': no_delay, 'reuse_port': reuse_port, 'mptcp': mptcp, 'ebpf': ebpf, 'acl': '/etc/shadowsocks-libev/local.acl', 'plugin': '/usr/local/bin/obfs-server', 'plugin_opts': 'obfs=http;mptcp;fast-open;t=400'}
-            else:
-                shadowsocks_config = {'server': ('[::0]', '0.0.0.0'), 'port_conf': portconf, 'local_port': 1081, 'mode': 'tcp_and_udp', 'timeout': timeout, 'method': method, 'verbose': verbose, 'ipv6_first': True, 'prefer_ipv6': prefer_ipv6, 'fast_open': fast_open, 'no_delay': no_delay, 'reuse_port': reuse_port, 'mptcp': mptcp, 'ebpf': ebpf, 'acl': '/etc/shadowsocks-libev/local.acl'}
+        server = ('[::0]', '0.0.0.0')
+    # The keys in this order: another one is another file, and a restart
+    shadowsocks_config = {
+        'server': server,
+        **({'port_key': portkey} if 'port_key' in data else {'port_conf': portconf}),
+        'local_port': 1081, 'mode': 'tcp_and_udp', 'timeout': timeout, 'method': method, 'verbose': verbose,
+        'ipv6_first': True, 'prefer_ipv6': prefer_ipv6, 'fast_open': fast_open, 'no_delay': no_delay,
+        'reuse_port': reuse_port, 'mptcp': mptcp, 'ebpf': ebpf, 'acl': '/etc/shadowsocks-libev/local.acl',
+        **plugin,
+    }
 
     _atomic_write_json('/etc/shadowsocks-libev/manager.json', shadowsocks_config)
     final_md5 = hashlib.md5(file_as_bytes('/etc/shadowsocks-libev/manager.json')).hexdigest()
@@ -8250,11 +8242,24 @@ def _mqvpn_routed_conflict(users, username, nets):
                for other in users if other != username
                for net in _mqvpn_routed_nets(users, other) for mine in nets)
 
-def _mqvpn_sync_routes(username, nets):
-    """server.json's routes of *username* (mqvpn's next start) and the
-    running daemon's."""
+def _omr_bgp_prefixes(username):
+    """The public prefixes omr_bgp routes to *username*, without NAT."""
+    if _omr_bgp_router is None:
+        return []
+    return [ipaddress.ip_network(p) for p in _omr_bgp_router.router_prefixes(username).values()]
+
+def _mqvpn_sync_routes(username, nets, live=True):
+    """server.json's routes of *username* (mqvpn's next start) and, if
+    *live*, the running daemon's: its routed LANs *nets* and its omr_bgp
+    prefixes (set_user_routes replaces them all, each wiped the other's).
+    Called with the config lock held since *nets* was read."""
     if not os.path.isfile(MQVPN_SERVER_FILE):
         return
+    if nets:
+        # One stored by a release that did not check it (/lan)
+        vps_nets = _vps_networks()
+        nets = [net for net in nets if not _overlaps_any(net, vps_nets)]
+    nets = list(nets) + [net for net in _omr_bgp_prefixes(username) if net not in nets]
     with _omr_config_lock():
         mqvpn_cfg = _mqvpn_server_cfg()
         initial = copy.deepcopy(mqvpn_cfg)
@@ -8266,6 +8271,9 @@ def _mqvpn_sync_routes(username, nets):
             mqvpn_cfg.pop('user_routes', None)
         if mqvpn_cfg != initial:
             _atomic_write_json(MQVPN_SERVER_FILE, mqvpn_cfg, indent=2)
+    if not live:
+        LOG.warning("MQVPN control API too slow, routes of %s applied at mqvpn's next start", log_safe(username))
+        return
     api_result = mqvpn_api({'cmd': 'set_user_routes', 'name': username, 'routes': [str(net) for net in nets]})
     if not api_result.get('ok'):
         # not an MQVPN user of the running daemon (yet): server.json has it
@@ -8290,12 +8298,26 @@ def mqvpn_routed(*, params: MQVPNRouted, current_user: User = Depends(get_curren
         if not nets:
             # Told routed, the router stopped its NAT with no route back
             return {'result': 'error', 'reason': 'No routable LAN, set it with /lan first', 'route': 'mqvpn_routed'}
+        vps_nets = _vps_networks()
+        if any(_overlaps_any(net, vps_nets) for net in nets):
+            return {'result': 'error', 'reason': "LAN overlaps the VPS's own network", 'route': 'mqvpn_routed'}
         if _mqvpn_routed_conflict(users, current_user.username, nets):
             return {'result': 'conflict', 'reason': 'LAN overlaps another routed MQVPN LAN', 'route': 'mqvpn_routed'}
     # server.json first: one it can't parse left the flag saved, and a 500
     _mqvpn_sync_routes(current_user.username, nets)
     modif_config_user(current_user.username, {'mqvpn_routed': params.enabled})
     return {'result': 'done', 'reason': 'changes applied', 'route': 'mqvpn_routed'}
+
+# Serialised: a /mqvpn_routed or /lan of another worker between its read and
+# its write had its LAN routes replaced by the ones of before
+@_serialise_config_write
+def _mqvpn_bgp_routes_sync(username):
+    """omr_bgp's hook, a prefix given or taken back: *username*'s routes
+    again, its routed LANs kept. Not while its access is cut (a suspension
+    removed its MQVPN routes, its resume puts them back)."""
+    users = read_omr_config().get('users', [{}])[0]
+    if not _user_access_cut(users.get(username)):
+        _mqvpn_sync_routes(username, _mqvpn_routed_nets(users, username))
 
 def mqvpn_routed_resync(username=None):
     """server.json's user_routes and the running daemon's, from the users
@@ -8305,11 +8327,16 @@ def mqvpn_routed_resync(username=None):
     cut off until it posted /lan again."""
     if not os.path.isfile(MQVPN_SERVER_FILE):
         return
-    users = read_omr_config().get('users', [{}])[0]
-    for name in ([username] if username else list(users)):
-        udata = users.get(name) or {}
-        if udata.get('mqvpn_routed') and (username or not _user_access_cut(udata)):
-            _mqvpn_sync_routes(name, _mqvpn_routed_nets(users, name))
+    # Before the API serves, at startup: 5 s per user on a wedged mqvpn
+    deadline = time.monotonic() + MQVPN_PUSH_DEADLINE
+    for name in ([username] if username else list(read_omr_config().get('users', [{}])[0])):
+        # One lock per user, its data read again under it: another worker's
+        # change meanwhile was undone, and requests wait for one push at most
+        with _omr_config_lock():
+            users = read_omr_config().get('users', [{}])[0]
+            udata = users.get(name) or {}
+            if (udata.get('mqvpn_routed') or _omr_bgp_prefixes(name)) and (username or not _user_access_cut(udata)):
+                _mqvpn_sync_routes(name, _mqvpn_routed_nets(users, name), live=time.monotonic() <= deadline)
 
 # List MQVPN users. Three views that can legitimately differ:
 #   configured - present in /etc/mqvpn/server.json (what omr-admin writes)
@@ -9394,6 +9421,11 @@ class Wanips(BaseModel):
 WAN_MAX_IPS = 32
 WAN_MIN_PREFIX = {4: 24, 6: 48}
 
+# What ss-server may not connect to for its users: the VPS's own loopback
+# services. TCP only, it does not check its UDP relay (see _ss_manager_send).
+# Same list in omr-server's installer.
+SS_ACL_BLOCK = '[outbound_block_list]\n0.0.0.0/8\n127.0.0.0/8\n::/128\n::1/128\n::ffff:0:0/96\n'
+
 def _write_ss_acl(fallback=()):
     """shadowsocks-libev's ACL from the WAN IPs of every user, *fallback*
     when none has any (left as it is without one)."""
@@ -9401,7 +9433,7 @@ def _write_ss_acl(fallback=()):
     all_ips = dict.fromkeys(ip for udata in users.values() for ip in (udata.get('wanips') or [])
                             if isinstance(ip, str) and _ip_network(ip) is not None)
     if all_ips or fallback:
-        _atomic_write_text('/etc/shadowsocks-libev/local.acl', '[white_list]\n' + '\n'.join(all_ips or fallback) + '\n')
+        _atomic_write_text('/etc/shadowsocks-libev/local.acl', '[white_list]\n' + '\n'.join(all_ips or fallback) + '\n' + SS_ACL_BLOCK)
 
 @app.post('/wan', summary="Set WAN IPs")
 def wan(*, wanips: Wanips, current_user: User = Depends(get_current_user)):
@@ -9502,6 +9534,11 @@ def lan(*, lanconfig: Lanips, current_user: User = Depends(get_current_user)):
     previous_lanips = previous_config.get('users', [{}])[0].get(
         current_user.username, {}).get('lanips', [])
     user_lan_networks = [_lan_network(lan) for lan in lanips]
+    # omr-service routes a LAN to its router with client2client off too. The
+    # main router's as well: the VPS lost its gateway, DNS or private network.
+    vps_nets = _vps_networks()
+    if any(net is not None and _overlaps_any(net, vps_nets) for net in user_lan_networks):
+        return {'result': 'error', 'reason': "LAN overlaps the VPS's own network", 'route': 'lan'}
     if previous_config.get('client2client'):
         # Only then is a LAN routed to the router (and the others to it).
         if None in user_lan_networks:
@@ -9611,6 +9648,12 @@ def _valid_ula(value, main=False):
     if main and net.is_global and not any(addr in net for addr in _vps_ipv6_addresses()):
         return net
     return None
+
+def _vps_ula_networks():
+    """The ULA networks of the VPS (_vps_networks), which no router may route.
+    Not its public ones: a main router's prefix can be a part of the one on
+    the VPS's interface (_valid_ula refuses one with an address of the VPS)."""
+    return [net for net in _vps_networks() if net.version == 6 and net.subnet_of(_ULA_NET)]
 
 def _userid_names(users, userid):
     """The users acting as *userid*: those that have it, and for 0, the main
@@ -9739,7 +9782,7 @@ def _vpnips_ula_error(omr_config_data, current_user, ula):
         return None
     userid = 0 if current_user.userid is None else int(current_user.userid)
     net = _valid_ula(ula, userid == 0)
-    if net is None:
+    if net is None or _overlaps_any(net, _vps_ula_networks()):
         return {'result': 'error', 'reason': 'Invalid ula', 'route': 'vpnips'}
     users = omr_config_data['users'][0]
     own = _userid_names(users, userid) | {current_user.username}
@@ -10097,11 +10140,12 @@ def _check_6in4_confs():
     config too, so that the router, missing them in /config, posts its own
     again: a router address another router's (two users with the same one
     lose it both, as there is no telling whose it is), and a ULA that isn't
-    one or overlaps another user's (both too). A file is rewritten from what
+    one or overlaps the VPS's own network or another user's (both too). A file is rewritten from what
     its userid stored, and removed with its unit when that is nothing, as
     for a userid nobody has."""
     if not os.path.isdir(OMR_6IN4_DIR):
         return
+    vps_nets = _vps_ula_networks()
     with _omr_config_lock():
         def clean(content):
             users = content['users'][0]
@@ -10129,7 +10173,7 @@ def _check_6in4_confs():
                 ula = ucfg.get('ula')
                 if ula and ula != 'auto':
                     net = _valid_ula(ula, group_of[name] == 0)
-                    if net is None or any(
+                    if net is None or _overlaps_any(net, vps_nets) or any(
                             group_of.get(other, -1) != group_of[name] and
                             _valid_ula(o.get('ula'), group_of.get(other) == 0) is not None and
                             _valid_ula(o.get('ula'), group_of.get(other) == 0).overlaps(net)
@@ -11112,7 +11156,8 @@ def _resume_user_access(username, udata, suspended):
         with _omr_config_lock(exclusive=True):
             mqvpn_cfg = _mqvpn_server_cfg()
             users = mqvpn_cfg.setdefault('users', [])
-            if not any(isinstance(u, dict) and u.get('name') == username for u in users):
+            entry = next((u for u in users if isinstance(u, dict) and u.get('name') == username), None)
+            if entry is None:
                 entry = dict(mqvpn['user'])
                 # Its address given to another user meanwhile (by hand):
                 # one address for two clients, or a config mqvpn refuses
@@ -11130,9 +11175,11 @@ def _resume_user_access(username, udata, suspended):
                                     len(saved) - room, log_safe(username))
                     policy.extend(saved[:room])
                 _atomic_write_json(MQVPN_SERVER_FILE, mqvpn_cfg, indent=2)
-        # Its key live; a fixed address only at mqvpn's next start (the
-        # control API has no command for it)
-        result = mqvpn_api({'cmd': 'add_user', 'name': username, 'key': mqvpn['user'].get('key', '')})
+        # Live as in server.json. Without its fixed address, it got the last
+        # one mqvpn remembers for it, or a new one if mqvpn restarted
+        # meanwhile, while omr_bgp sent its public IP to the fixed one.
+        # Refused, it has it from mqvpn's next start.
+        result, _ = _mqvpn_api_add_user(username, entry.get('key', ''), entry.get('fixed_ip'))
         if not result.get('ok'):
             LOG.warning("MQVPN control API add_user failed for %s: %s", log_safe(username), log_safe(result.get('error', result)))
         # Its routed LAN, which remove_mqvpn took with the user

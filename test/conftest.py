@@ -420,6 +420,8 @@ def no_public_lookup():
         patch.dict(omr_admin._public_lookup_failed, clear=True),
         # /remove_user purged the BGP config of the machine running the tests
         patch("omr_admin._omr_bgp_router", None),
+        # the LAN of the machine running the tests is not the VPS's
+        patch("omr_admin._vps_networks", return_value=set()),
     ):
         yield
 

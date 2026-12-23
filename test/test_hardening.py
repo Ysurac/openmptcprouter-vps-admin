@@ -975,6 +975,29 @@ class TestV2rayDelUser:
             omr_admin.v2ray_del_user("bob")
         assert write.called and run.called
 
+    def test_user_added_again_is_replaced(self):
+        # left by a failed removal, it was listed twice
+        config = {"inbounds": [
+            {"tag": "omrin-tunnel", "settings": {"clients": [{"id": "old", "email": "bob"}, {"id": "a", "email": "al"}]}},
+            {"tag": "omrin-trojan-tunnel", "settings": {"clients": []}},
+            {"tag": "omrin-socks-tunnel", "settings": {"accounts": [{"pass": "old", "user": "bob"}]}},
+            {"tag": "api", "settings": {}}]}
+        with (
+            patch("shutil.which", return_value="/usr/bin/v2ray"),
+            patch("os.path.isfile", return_value=True),
+            patch("builtins.open", side_effect=_open_with({"/etc/v2ray/v2ray-server.json": json.dumps(config)})),
+            patch("omr_admin.file_as_bytes", return_value=b"x"),
+            patch("omr_admin._atomic_write_json") as write,
+            patch("omr_admin._v2ray_api_adi") as adi,
+        ):
+            omr_admin.v2ray_add_user("bob", "new", restart=0)
+        tunnel, trojan, socks, api = write.call_args.args[1]["inbounds"]
+        assert tunnel["settings"]["clients"] == [{"id": "a", "email": "al"},
+                                                 {"id": "new", "level": 0, "alterId": 0, "email": "bob"}]
+        assert trojan["settings"]["clients"] == [{"password": "new", "email": "bob"}]
+        assert socks["settings"]["accounts"] == [{"pass": "new", "user": "bob"}]
+        assert api == {"tag": "api", "settings": {}} and adi.call_count == 3
+
 
 # ---------------------------------------------------------------------------
 # Ports with a leading zero: nft reads them as octal
@@ -2043,7 +2066,7 @@ class TestWanAcl:
         ):
             r = other_client.post("/wan", json={"ips": "203.0.113.4"})
         assert r.json()["result"] == "done"
-        assert written["/etc/shadowsocks-libev/local.acl"] == "[white_list]\n198.51.100.7\n203.0.113.4\n"
+        assert written["/etc/shadowsocks-libev/local.acl"] == "[white_list]\n198.51.100.7\n203.0.113.4\n" + omr_admin.SS_ACL_BLOCK
         assert depth == [1]
 
     def test_removed_users_ips_leave_the_acl(self):
@@ -2055,7 +2078,7 @@ class TestWanAcl:
             patch("omr_admin._atomic_write_text", side_effect=lambda p, t, **k: written.update({p: t})),
         ):
             omr_admin._write_ss_acl()
-        assert written["/etc/shadowsocks-libev/local.acl"] == "[white_list]\n198.51.100.7\n"
+        assert written["/etc/shadowsocks-libev/local.acl"] == "[white_list]\n198.51.100.7\n" + omr_admin.SS_ACL_BLOCK
         del config["users"][0]["openmptcprouter"]["wanips"]
         written.clear()
         with (
@@ -2730,6 +2753,29 @@ class TestDisabledUserAccess:
         assert written["/etc/mqvpn/server.json"] == {"users": [{"name": "openmptcprouter", "key": "a"},
                                                                {"name": "readonly", "key": "k"}]}
         api.assert_called_once_with({"cmd": "add_user", "name": "readonly", "key": "k"})
+
+    @pytest.mark.parametrize("refused", [False, True])
+    def test_mqvpn_fixed_ip_live_at_once(self, refused):
+        # left out, omr_bgp sent its public IP to an address it no longer had
+        written = {}
+        calls = []
+
+        def api(cmd):
+            calls.append(cmd)
+            return {"ok": False, "error": "fixed_ip invalid or unavailable"} if refused and "fixed_ip" in cmd else {"ok": True}
+        user = {"name": "readonly", "key": "k", "fixed_ip": "10.255.220.10"}
+        with (
+            patch("os.path.isfile", side_effect=lambda p: p == "/etc/mqvpn/server.json"),
+            patch("builtins.open", side_effect=_open_with({"/etc/mqvpn/server.json": json.dumps({"users": []})})),
+            patch("omr_admin._atomic_write_json", side_effect=lambda p, d, **k: written.update({p: d})),
+            patch("omr_admin.mqvpn_api", side_effect=api),
+        ):
+            omr_admin._resume_user_access("readonly", {}, {"mqvpn": {"user": user, "path_policy": []}})
+        assert calls[0] == dict(user, cmd="add_user")
+        # refused (another client has it now): its key all the same, the
+        # address from mqvpn's next start
+        assert calls[1:] == ([{"cmd": "add_user", "name": "readonly", "key": "k"}] if refused else [])
+        assert written["/etc/mqvpn/server.json"]["users"] == [user]
 
     def test_mqvpn_fixed_ip_taken_meanwhile_not_put_back(self):
         server = {"users": [{"name": "alice", "key": "a", "fixed_ip": "10.255.220.10"}]}
