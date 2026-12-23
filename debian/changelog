@@ -1,3 +1,20 @@
+omr-vps-admin (0.19+20261223) unstable; urgency=medium
+
+  * omr_bgp: /bgp/prefix routes a router a public IPv4 prefix of the pools (/24 to /30, the first free aligned /29 by default), with no NAT: hosts behind the router use its addresses as they are, inbound and outbound. It needs an MQVPN account, and must not overlap another router's prefix, a router's public IPv4 or an address of the VPS. While assigned, it is in the router's MQVPN user_routes (mqvpn accepts it as a source from that router only), routed to mqvpn0 (proto 77, put back within 10 s after an mqvpn restart) and let in by the chain inet omr bgp_forward (nftables/omr.nft of omr-server, needed for inbound traffic); BIRD announces it while the router is connected. /bgp/prefix/remove and /remove_user take it back, /bgp/router/remove leaves it. GET /bgp gives each router's prefix4, /config the router's own as bgp_prefix. A public IPv4 (/bgp/router) is never taken in a prefix, and new pools must keep the prefixes
+  * /mqvpn_routed and omr_bgp's prefix share a user's MQVPN user_routes: each one's change keeps the other's (set_user_routes replaces the whole list). They are written again at startup for a user with a prefix too
+  * docs/omr-bgp.md: routed IPv4 prefix (setup, checks, limits, uninstall), tested on the bench (announce and withdraw, TCP both ways untranslated, with a public IPv4 as well, kernel route restored, mqvpn refusing the prefix as a source once taken back, inbound rejected without the bgp_forward rule); its router side and IPv6 still to do
+  * security: /lan and /mqvpn_routed refuse a LAN overlapping the VPS's own networks (its interfaces' but the tunnels', its default gateway, its DNS servers), /vpnips a ULA overlapping its ULA networks: a router could have them routed to itself. One stored before is left out of MQVPN's user_routes, and of the routes with omr-server 0.1105
+  * security: ss-manager is reached on its unix socket (/run/shadowsocks-libev/manager.sock, omr-server 0.1105), 127.0.0.1:8839/udp without it: any Shadowsocks-libev user could send it commands through its own ss-server
+  * security: shadowsocks-libev's ACL (/wan) blocks the VPS's loopback to its users
+  * security: new V2Ray/Xray IDs (/add_user, GRE tunnels) are random (uuid4), uuid1 made them from the time and the MAC address. Existing ones are kept
+  * omr_bgp: a broken omr-bgp.json (a trailing comma) was read as empty, every router's public IP withdrawn within 10 s: what is live is kept until it is fixed. POST /bgp still replaces it, the broken file kept as omr-bgp.json.broken
+  * A suspended MQVPN user enabled again gets its fixed IP back at once, even if mqvpn restarted meanwhile or last gave it another address: omr_bgp sent its public IPv4 to the fixed one
+  * MQVPN user_routes: a prefix given by /bgp/prefix, or the startup's resync, at the same time as /mqvpn_routed or /lan on another worker, put back the routes of before. At startup, a wedged mqvpn no longer delays the API 5 s per routed user (15 s in all, server.json has the rest)
+  * omr-admin-config.json: the first backup of each of the last 7 days is kept with the 10 newest, which a few routers syncing replaced in minutes
+  * V2Ray: a user added again is replaced, not listed twice. /shadowsocks builds its config once instead of 20 copies, same file
+
+ -- OpenMPTCProuter <contact@openmptcprouter.com>  Wed, 23 Dec 2026 00:00:00 +0100
+
 omr-vps-admin (0.19+20261222) unstable; urgency=medium
 
   * omr_bgp: a router's LANs routed through MQVPN (/mqvpn_routed, server.json user_routes) leave with its public IPv4 too: not masqueraded by the router, they went out with the VPS's own address. Two routers of one lan_group connected at once can't be told apart on mqvpn0: their LAN leaves with one of their public IPv4s
