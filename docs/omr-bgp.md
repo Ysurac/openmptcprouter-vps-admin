@@ -62,8 +62,9 @@ announced by BIRD and the `omr_bgp` nft table loaded.
 The router needs no configuration: the NAT happens on the VPS. The VPS
 firewall already forwards DNAT-ed traffic to the VPN and 6in4 interfaces.
 
-A router can also be given a **routed IPv4 prefix** (/24 to /30) of the pools
-(`POST /bgp/prefix`), with no NAT: see [A routed IPv4 prefix](#4-a-routed-ipv4-prefix).
+A router can also be given a **routed prefix** of the pools per family (IPv4
+/24 to /30, IPv6 /48 to /64) with no NAT (`POST /bgp/prefix`), for hosts with
+their own public addresses behind it: see [A routed prefix](#4-a-routed-prefix).
 
 
 ### Several VPS
@@ -216,49 +217,106 @@ curl -sk -X POST "$API/bgp/router/remove" -H "$AUTH" -H 'Content-Type: applicati
 
 `/remove_user` takes both back too.
 
-### 4. A routed IPv4 prefix
+### 4. A routed prefix
 
 ```sh
 curl -sk -X POST "$API/bgp/prefix" -H "$AUTH" -H 'Content-Type: application/json' \
   -d '{"username": "router1", "prefixlen": 29}'
 # {"result": "done", "route": "bgp/prefix", "prefix": "203.0.113.8/29"}
+curl -sk -X POST "$API/bgp/prefix" -H "$AUTH" -H 'Content-Type: application/json' \
+  -d '{"username": "router1", "family": 6}'
+# {"result": "done", "route": "bgp/prefix", "prefix": "2001:db8:1::/64"}
 ```
 
-The prefix is routed to the router's MQVPN session, not translated: hosts
-behind the router use its addresses as they are, inbound and outbound.
-Without `prefix`, the first free aligned block of `prefixlen` (24 to 30, 29
-by default) of the IPv4 pools is used. Pass `"prefix"` to choose one: it
-must be in a pool, with no host bits, and must not overlap another router's
-prefix, a router's public IPv4 (the router's own included) or an address of
-the VPS. A router has at most one prefix: a new one replaces the previous
-one. It needs an MQVPN account, not a fixed IP.
+The prefix is routed to the router, not translated: hosts behind the router
+use its addresses as they are, inbound and outbound. **They are on the
+Internet with no NAT in front of them: the router's firewall protects them,
+not the VPS's**, which lets everything to the prefix through.
+
+Without `prefix`, the first free aligned block of `prefixlen` of the pools of
+`family` (default 4) is used: 24 to 30 in IPv4 (29 by default), 48 to 64 in
+IPv6 (64 by default). Pass `"prefix"` to choose one: it must be in a pool,
+with no host bits, and must not overlap another router's prefix, a router's
+public IP (the router's own included) or an address of the VPS. A router has
+at most one prefix per family: a new one replaces the previous one. It needs
+an MQVPN account (not a fixed IP), and in IPv6 the router's 6in4 tunnel too.
 
 While the prefix is assigned, the VPS:
 
-- adds it to the router's MQVPN `user_routes` (through omr-admin, with the
-  router's routed LANs of `/mqvpn_routed`): MQVPN sends traffic to the prefix
-  into the router's session, and accepts it as a source from that router
-  only;
-- routes it to the MQVPN interface (`ip route ... dev mqvpn0 proto 77`), put
-  back within 10 seconds when mqvpn restarts;
+- in IPv4, adds it to the router's MQVPN `user_routes` (through omr-admin,
+  with the router's routed LANs of `/mqvpn_routed`): MQVPN sends traffic to
+  the prefix into the router's session, and accepts it as a source from that
+  router only;
+- routes it to the MQVPN interface (`ip route ... dev mqvpn0 proto 77`), in
+  IPv6 to the router's 6in4 tunnel (`dev 6in4-user<id>`), put back within 10
+  seconds when mqvpn or the tunnel restarts;
 - lets inbound traffic to it through the firewall (chain `inet omr
   bgp_forward`). The VPS masquerades private sources only, so traffic from
   the prefix leaves with its own addresses.
 
 BIRD announces it while the router is connected, as the router's public IPs.
+Check with your provider which prefix lengths it accepts from the VPS.
 
-The router puts the prefix on a LAN interface, routes that LAN through MQVPN
-(not masqueraded) and gives its addresses to the hosts (DHCP or static); the
-prefix's network and broadcast addresses and the router's own address are
-not usable by hosts. The router's `/config` reply has the prefix under
-`bgp_prefix` (`{"ipv4": "203.0.113.8/29"}`).
+The router's `/config` reply has the prefixes under `bgp_prefix`
+(`{"ipv4": "203.0.113.8/29", "ipv6": "2001:db8:1::/64"}`).
 
-To take it back (`/remove_user` does it too; `/bgp/router/remove` doesn't):
+#### On the router
+
+OpenMPTCProuter sets the prefixes up on a device of their own: a port, a VLAN
+(`eth0.20`) or a bridge that no other interface uses. Nothing is done until it
+is chosen:
+
+```sh
+uci set openmptcprouter.settings.bgp_prefix_device='eth4'
+uci commit openmptcprouter
+/etc/init.d/openmptcprouter-vps restart
+```
+
+It then has an interface and a firewall zone named `omrpub`:
+
+- the router takes the first address of the prefix (`203.0.113.9`), DHCP
+  gives the others: 5 hosts in a /29, 1 in a /30. In IPv6, hosts take their
+  addresses in the first /64 (SLAAC or DHCPv6). IPv6 has to be enabled on the
+  router;
+- the hosts go out through the VPN only, with their own addresses: not
+  through the proxy (as long as "restrict to LAN", on by default, is: without
+  it the proxy takes every interface's traffic), nor by a WAN when the VPN is
+  down (they have no Internet then);
+- from the Internet, everything but ping is rejected. The hosts don't reach the
+  LAN nor the router, but for DHCP, DNS and ping.
+
+To open a port to a host, add a rule from the zone `vpn` to the zone `omrpub`
+(Network > Firewall > Traffic Rules):
+
+```sh
+uci -q batch <<EOF
+set firewall.pubweb=rule
+set firewall.pubweb.name='Public web server'
+set firewall.pubweb.src='vpn'
+set firewall.pubweb.dest='omrpub'
+set firewall.pubweb.dest_ip='203.0.113.10'
+set firewall.pubweb.proto='tcp'
+set firewall.pubweb.dest_port='443'
+set firewall.pubweb.target='ACCEPT'
+commit firewall
+EOF
+/etc/init.d/firewall reload
+```
+
+The sections are written again only when a prefix or the device changes, and
+removed with the prefix, the option, or MQVPN.
+
+#### Taking it back
+
+One family or both (without `family`). `/remove_user` does it too;
+`/bgp/router/remove` doesn't:
 
 ```sh
 curl -sk -X POST "$API/bgp/prefix/remove" -H "$AUTH" -H 'Content-Type: application/json' \
-  -d '{"username": "router1"}'
+  -d '{"username": "router1", "family": 6}'
 ```
+
+The router removes its side at its next sync with the VPS.
 
 ### 5. Check
 
@@ -267,7 +325,7 @@ curl -sk "$API/bgp" -H "$AUTH"
 ```
 
 The reply has the stored config, then for each router its public `ipv4` and
-`ipv6`, its routed `prefix4`, its inner `fixed_ip` and `ipv6_endpoint`, `connected` (`null` when
+`ipv6`, its routed `prefix4` and `prefix6`, its inner `fixed_ip` and `ipv6_endpoint`, `connected` (`null` when
 MQVPN can't be asked) and the public IPs `announced`, and the output of
 `birdc show protocols` under `bird`.
 The pools can't be changed to leave out an assigned prefix.
@@ -281,7 +339,8 @@ birdc show route protocol omr_routers6     # their /128
 birdc show route export omr_upstream1      # what is sent to a neighbor
 nft list table inet omr_bgp                # the DNAT/SNAT mappings
 nft list chain inet omr bgp_forward        # the routed prefixes let in
-ip route show proto 77                     # the routed prefixes, to mqvpn0
+ip route show proto 77                     # the routed IPv4 prefixes, to mqvpn0
+ip -6 route show proto 77                  # the IPv6 ones, to 6in4-user<id>
 journalctl -u omr-admin | grep omr_bgp     # apply errors
 ```
 
@@ -371,7 +430,9 @@ names `omr_routers`, `omr_routers6` and `omr_<neighbor>` there.
 ## Limits
 
 - One public address per router and family, translated 1:1 (NAT66 in
-  IPv6), and one routed IPv4 prefix: no routed IPv6 prefix yet.
+  IPv6), and one routed prefix per family.
+- In IPv6 the VPS doesn't check that a router sends from its own prefix only
+  (MQVPN does in IPv4).
 - A routed prefix of a router connected to several VPS is announced by each
   of them; all should give it the same prefix.
 - Only traffic routed through MQVPN (and IPv6 through the 6in4 tunnel over
@@ -392,6 +453,7 @@ systemctl restart omr-admin
 nft delete table inet omr_bgp
 nft flush chain inet omr bgp_forward
 ip route flush proto 77
+ip -6 route flush proto 77
 apt-get purge bird3     # or remove the include line from /etc/bird/bird.conf
 rm /etc/bird/omr-bgp.conf
 ```

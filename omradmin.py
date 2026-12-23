@@ -8243,10 +8243,11 @@ def _mqvpn_routed_conflict(users, username, nets):
                for net in _mqvpn_routed_nets(users, other) for mine in nets)
 
 def _omr_bgp_prefixes(username):
-    """The public prefixes omr_bgp routes to *username*, without NAT."""
+    """The public IPv4 prefixes omr_bgp routes to *username*, without NAT
+    (the IPv6 ones go through its 6in4 tunnel, not MQVPN's user_routes)."""
     if _omr_bgp_router is None:
         return []
-    return [ipaddress.ip_network(p) for p in _omr_bgp_router.router_prefixes(username).values()]
+    return [ipaddress.ip_network(p) for fam, p in _omr_bgp_router.router_prefixes(username).items() if fam == 'ipv4']
 
 def _mqvpn_sync_routes(username, nets, live=True):
     """server.json's routes of *username* (mqvpn's next start) and, if

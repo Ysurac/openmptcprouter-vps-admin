@@ -35,6 +35,7 @@ def bgp(tmp_path, monkeypatch):
     monkeypatch.setattr(omr_bgp, "MQVPN_FILE", str(tmp_path / "server.json"))
     monkeypatch.setattr(omr_bgp, "OMR_CONFIG_FILE", str(tmp_path / "omr-admin-config.json"))
     monkeypatch.setattr(omr_bgp, "OMR_6IN4_DIR", str(tmp_path / "omr-6in4"))
+    monkeypatch.setattr(omr_bgp, "NET_CLASS_DIR", str(tmp_path / "net"))
     monkeypatch.setattr(omr_bgp, "_applied", None)
     monkeypatch.setattr(omr_bgp, "_failed", None)
     monkeypatch.setattr(omr_bgp, "_leader_fd", None)
@@ -119,7 +120,7 @@ def test_endpoints(bgp, admin_client):
     with patch("omr_bgp.shutil.which", return_value=None), \
             patch("omr_bgp._mqvpn_status", lambda: {"clients": [{"user": "r1"}]}):
         routers = admin_client.get("/bgp").json()["routers"]
-    assert routers[0] == {"username": "r1", "ipv4": "203.0.113.1", "ipv6": "2001:db8:1::1", "prefix4": None,
+    assert routers[0] == {"username": "r1", "ipv4": "203.0.113.1", "ipv6": "2001:db8:1::1", "prefix4": None, "prefix6": None,
                           "fixed_ip": "10.255.220.5", "ipv6_endpoint": "fd00::a00:6", "connected": True,
                           "announced": ["2001:db8:1::1", "203.0.113.1"]}
     assert admin_client.post("/bgp/router/remove", json={"username": "r1", "family": 6}).json()["result"] == "done"
@@ -134,17 +135,17 @@ def test_sync(bgp, monkeypatch):
     run = MagicMock(return_value=MagicMock(returncode=0, stdout="Reconfigured\n", stderr=""))
     with patch("omr_bgp.subprocess.run", run), patch("omr_bgp.shutil.which", return_value="/usr/sbin/birdc"):
         omr_bgp.sync_once()
-        assert run.call_count == 4   # birdc configure, nft -f (NAT, then bgp_forward), ip route show (routed prefixes)
+        assert run.call_count == 5   # birdc configure, nft -f (NAT, then bgp_forward), ip -4 and -6 route show
         conf = (bgp / "omr-bgp.conf").read_text()
         assert "203.0.113.1/32" in conf and "2001:db8:1::1/128" in conf
         assert 'include "%s";' % omr_bgp.BIRD_INCLUDE in (bgp / "bird.conf").read_text()
         omr_bgp.sync_once()
-        assert run.call_count == 4   # nothing changed, nothing applied
+        assert run.call_count == 5   # nothing changed, nothing applied
         # control socket down: kept for a while, then every route withdrawn
         monkeypatch.setattr(omr_bgp, "_mqvpn_status", lambda: None)
         for _ in range(omr_bgp.MQVPN_FAILURES_MAX - 1):
             omr_bgp.sync_once()
-        assert run.call_count == 4
+        assert run.call_count == 5
         omr_bgp.sync_once()
         assert "203.0.113.1" not in (bgp / "omr-bgp.conf").read_text()
 
@@ -161,7 +162,7 @@ def test_startup_waits_for_mqvpn(bgp, monkeypatch):
             omr_bgp.sync_once()
         assert run.call_count == 0
         omr_bgp.sync_once()
-        assert run.call_count == 4
+        assert run.call_count == 5
 
 
 def test_password_newline_refused(bgp, admin_client):
@@ -199,7 +200,7 @@ def test_nat_applied_when_bird_refuses(bgp, monkeypatch):
     run = MagicMock(return_value=MagicMock(returncode=0, stdout="Unable to connect\n", stderr=""))
     with patch("omr_bgp.subprocess.run", run), patch("omr_bgp.shutil.which", return_value="/usr/sbin/birdc"):
         omr_bgp.sync_once()
-    assert [c.args[0][0] for c in run.call_args_list] == ["birdc", "nft", "nft", "ip"]
+    assert [c.args[0][0] for c in run.call_args_list] == ["birdc", "nft", "nft", "ip", "ip"]
     assert omr_bgp._applied is None   # retried later
 
 
@@ -279,7 +280,7 @@ def test_broken_config_keeps_what_is_live(bgp, admin_client, monkeypatch):
     assert (bgp / "omr-bgp.json.broken").read_text() == broken
 
 
-@pytest.mark.parametrize("prefixes, ok", [((), True), (("203.0.113.8/29",), False)])
+@pytest.mark.parametrize("prefixes, ok", [({}, True), ({"203.0.113.8/29": "mqvpn0"}, False)])
 def test_nat_applied_without_table_inet_omr(prefixes, ok):
     # in one transaction, nft refused the NAT with the bgp_forward chain
     scripts = []
@@ -291,7 +292,7 @@ def test_nat_applied_without_table_inet_omr(prefixes, ok):
         return MagicMock(returncode=0, stdout="", stderr="")
     with patch("omr_bgp.subprocess.run", run), patch("omr_bgp._apply_bird", return_value=True):
         # without a prefix nothing is missing: not retried for ever
-        assert omr_bgp._apply("", omr_bgp.render_nft({"203.0.113.1": ["10.255.220.5"]}), (prefixes, "mqvpn0")) is ok
+        assert omr_bgp._apply("", omr_bgp.render_nft({"203.0.113.1": ["10.255.220.5"]}), prefixes) is ok
     assert "dnat ip to 10.255.220.5" in scripts[0] and "bgp_forward" not in scripts[0]
 
 
@@ -333,7 +334,7 @@ def test_prefix_endpoints(bgp, admin_client, monkeypatch):
     assert post("/bgp/prefix", {"username": "r2", "prefix": "203.0.113.16/31"})["result"] == "error"
     assert admin_client.post("/bgp/prefix", json={"username": "r2", "prefixlen": 23}).status_code == 422
     assert post("/bgp/prefix", {"username": "r2", "prefix": "198.51.100.0/29"})["reason"] == "prefix is out of the pools"
-    assert post("/bgp/prefix", {"username": "r2", "prefix": "2001:db8:1::/126"})["reason"] == "Invalid prefix"
+    assert post("/bgp/prefix", {"username": "r2", "prefix": "2001:db8:1::/126"})["result"] == "error"
     # the pools must keep the prefixes
     assert post("/bgp", dict(_POOLS, pools=["203.0.113.0/29", "203.0.113.8/29"]))["result"] == "error"
     assert post("/bgp", dict(_POOLS, pools=["203.0.113.0/27"]))["result"] == "done"
@@ -347,16 +348,79 @@ def test_prefix_endpoints(bgp, admin_client, monkeypatch):
     assert omr_bgp.router_prefixes("r2") == {}
 
 
+def test_prefix6_endpoints(bgp, admin_client, monkeypatch):
+    hook = MagicMock()
+    monkeypatch.setattr(omr_bgp, "_sync_routes", hook)
+    def post(path, body):
+        return admin_client.post(path, json=body).json()
+    assert post("/bgp", dict(_POOLS, pools=["203.0.113.0/26", "2001:db8:1::/48"]))["result"] == "done"
+    # through the router's 6in4 tunnel, announced with its MQVPN session
+    assert post("/bgp/prefix", {"username": "r2", "family": 6})["reason"] == "User has no 6in4 tunnel"
+    assert post("/bgp/prefix", {"username": "main", "family": 6})["reason"] == "User has no MQVPN account"
+    assert post("/bgp/prefix", {"username": "r1", "family": 6})["prefix"] == "2001:db8:1::/64"
+    assert post("/bgp/prefix", {"username": "r1"})["prefix"] == "203.0.113.0/29"
+    assert omr_bgp.router_prefixes("r1") == {"ipv4": "203.0.113.0/29", "ipv6": "2001:db8:1::/64"}
+    # MQVPN's user_routes are IPv4 only
+    with patch.object(omr_admin, "_omr_bgp_router", omr_bgp):
+        assert [str(n) for n in omr_admin._omr_bgp_prefixes("r1")] == ["203.0.113.0/29"]
+    # a 1:1 address skips the prefix at once (a /64's addresses, one by one, never end)
+    assert post("/bgp/router", {"username": "nofixed", "family": 6})["public_ip"] == "2001:db8:1:1::"
+    assert post("/bgp/prefix", {"username": "nofixed", "family": 6})["prefix"] == "2001:db8:1:2::/64"
+    for prefix in ("2001:db8:1::/64", "2001:db8:1:1::/64", "2001:db8:1::/48", "2001:db8:1:5::/65", "2001:db8:2::/64",
+                   "2001:db8:1:5::1/64", "2001:db8:1:5::%x/64"):
+        assert post("/bgp/prefix", {"username": "nofixed", "prefix": prefix})["result"] == "error", prefix
+    assert post("/bgp/prefix", {"username": "nofixed", "family": 4, "prefix": "2001:db8:1:5::/64"})["result"] == "error"
+    assert post("/bgp/prefix", {"username": "nofixed", "family": 4, "prefixlen": 64})["result"] == "error"
+    assert post("/bgp/prefix", {"username": "nofixed", "family": 6, "prefixlen": 29})["result"] == "error"
+    # one family taken back, then both; the 1:1 address stays
+    assert post("/bgp/prefix/remove", {"username": "r1", "family": 6})["result"] == "done"
+    assert omr_bgp.router_prefixes("r1") == {"ipv4": "203.0.113.0/29"}
+    for user in ("r1", "nofixed"):
+        assert post("/bgp/prefix/remove", {"username": user})["result"] == "done"
+    assert omr_bgp._read_cfg()["routers"] == {"nofixed": {"ipv6": "2001:db8:1:1::"}}
+
+
 def test_render_prefixes():
-    bird = omr_bgp.render_bird(_BGP, {}, ["203.0.113.8/29"])
-    routers4 = bird.split("protocol static omr_routers {")[1].split("}")[0]
-    assert "route 203.0.113.8/29 blackhole;" in routers4
-    nft = omr_bgp.render_forward(("203.0.113.8/29", "203.0.113.16/30"), "mqvpn0")
+    bird = omr_bgp.render_bird(_BGP, {}, ["203.0.113.8/29", "2001:db8:1::/64"])
+    routers4, routers6 = (bird.split("protocol static %s {" % p)[1].split("}")[0] for p in ("omr_routers", "omr_routers6"))
+    assert "route 203.0.113.8/29 blackhole;" in routers4 and "2001" not in routers4
+    assert "route 2001:db8:1::/64 blackhole;" in routers6 and "203" not in routers6
+    nft = omr_bgp.render_forward({"203.0.113.8/29": "mqvpn0", "2001:db8:1::/64": "6in4-user1"})
     assert "flush chain inet omr bgp_forward" in nft
-    assert 'add rule inet omr bgp_forward ip daddr { 203.0.113.16/30, 203.0.113.8/29 } oifname "mqvpn0" accept' in nft
+    assert 'add rule inet omr bgp_forward ip daddr 203.0.113.8/29 oifname "mqvpn0" accept' in nft
+    assert 'add rule inet omr bgp_forward ip6 daddr 2001:db8:1::/64 oifname "6in4-user1" accept' in nft
     # no prefix: the chain is emptied
-    nft = omr_bgp.render_forward((), "mqvpn0")
+    nft = omr_bgp.render_forward({})
     assert "flush chain inet omr bgp_forward" in nft and "add rule inet omr bgp_forward" not in nft
+
+
+def test_sync_prefix6(bgp, monkeypatch):
+    (bgp / "omr-bgp.json").write_text(json.dumps(dict(_BGP, routers={"r1": {"prefix6": "2001:db8:1::/64"}})))
+    monkeypatch.setattr(omr_bgp, "_mqvpn_status", lambda: {"clients": [{"user": "r1"}]})
+    kernel = {}
+
+    def run(cmd, **kw):
+        out = "Reconfigured\n"
+        if cmd[:3] == ["ip", "-6", "route"]:
+            out = "".join("%s dev %s metric 1024 pref medium\n" % kv for kv in kernel.items())
+        elif cmd[0] == "ip" and cmd[2] == "show":
+            out = ""
+        elif cmd[:3] == ["ip", "route", "replace"]:
+            kernel[cmd[3]] = cmd[5]
+        elif cmd[:3] == ["ip", "route", "del"]:
+            kernel.pop(cmd[3])
+        return MagicMock(returncode=0, stdout=out, stderr="")
+    with patch("omr_bgp.subprocess.run", run), patch("omr_bgp.shutil.which", return_value="/usr/sbin/birdc"):
+        # no 6in4 tunnel up: nowhere to route it, not announced
+        omr_bgp.sync_once()
+        assert kernel == {} and "2001:db8:1::/64" not in (bgp / "omr-bgp.conf").read_text()
+        (bgp / "net" / "6in4-user1").mkdir(parents=True)
+        omr_bgp.sync_once()
+        assert kernel == {"2001:db8:1::/64": "6in4-user1"}
+        assert "route 2001:db8:1::/64 blackhole;" in (bgp / "omr-bgp.conf").read_text()
+        (bgp / "omr-bgp.json").write_text(json.dumps(_BGP))
+        omr_bgp.sync_once()
+        assert kernel == {}
 
 
 def test_sync_prefix(bgp, monkeypatch):
@@ -368,7 +432,9 @@ def test_sync_prefix(bgp, monkeypatch):
     def run(cmd, **kw):
         calls.append(cmd)
         out = "Reconfigured\n"
-        if cmd[:3] == ["ip", "-4", "route"]:
+        if cmd[:3] == ["ip", "-6", "route"]:
+            out = ""
+        elif cmd[:3] == ["ip", "-4", "route"]:
             out = "".join("%s dev %s proto 77 scope link\n" % kv for kv in kernel.items())
         elif cmd[:3] == ["ip", "route", "replace"]:
             kernel[cmd[3]] = cmd[5]

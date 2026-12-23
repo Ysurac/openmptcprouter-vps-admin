@@ -275,12 +275,12 @@ checked every 10 s. See [omr-bgp.md](omr-bgp.md) for the setup
 
 | Method | Path | Description |
 |--------|------|-------------|
-| GET | `/bgp` | Config, each router's public IPv4/IPv6 and routed `prefix4`, inner addresses, connected and announced state, `birdc show protocols` |
+| GET | `/bgp` | Config, each router's public IPv4/IPv6 and routed `prefix4`/`prefix6`, inner addresses, connected and announced state, `birdc show protocols` |
 | POST | `/bgp` | Set `local_as`, `neighbors` (`name`, IPv4 or IPv6 `address`, `as`, optional `password`, `multihop`) and IPv4/IPv6 `pools` |
 | POST | `/bgp/router` | Give `username` a `public_ip` of the pools, or the first free one of `family` (4 or 6, default 4); IPv4 needs an MQVPN `fixed_ip`, IPv6 the router's 6in4 tunnel |
 | POST | `/bgp/router/remove` | Take `username`'s public IP of `family` back, both without it (also done by `/remove_user`) |
-| POST | `/bgp/prefix` | Route `username` a public IPv4 `prefix` of the pools (/24 to /30), or the first free one of `prefixlen` (default 29); needs an MQVPN account |
-| POST | `/bgp/prefix/remove` | Take `username`'s routed prefix back (also done by `/remove_user`) |
+| POST | `/bgp/prefix` | Route `username` a public `prefix` of the pools (IPv4 /24 to /30, IPv6 /48 to /64), or the first free one of `family` (4 or 6, default 4) and `prefixlen` (default 29, 64 in IPv6); needs an MQVPN account, in IPv6 the router's 6in4 tunnel too |
+| POST | `/bgp/prefix/remove` | Take `username`'s routed prefix of `family` back, both without it (also done by `/remove_user`) |
 
 `/metrics/report?since=7d&interface=wan` (default 7 days, at most 30) sums up
 each interface over the window: `availability_pct` (share of samples where the
