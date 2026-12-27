@@ -1414,6 +1414,19 @@ class TestSerialEnforcedOnEveryRoute:
             assert unauth_client.get("/vpn_list", headers=other).status_code == 403
         assert len(config["users"][0]["openmptcprouter"]["serial_tokens"]) == 1
 
+    @pytest.mark.parametrize("host", ["vps/status#", "vps:65500/config?"])
+    def test_host_header_naming_a_serial_route_refused(self, unauth_client, host):
+        """Starlette before 1.0.1 (CVE-2026-48710), the newest a Python 3.9
+        installs, builds request.url from the Host header: with this one, the
+        URL path of /vpn_list was /status or /config."""
+        config = _config()
+        config["serial_enforce"] = True
+        config["users"][0]["openmptcprouter"]["serial"] = "S1"
+        with patch("omr_admin.read_omr_config", side_effect=lambda: config):
+            auth = {"Authorization": f"Bearer {self._token(4)}", "Host": host}
+            r = unauth_client.get("/vpn_list", headers=auth)
+            assert r.status_code == 403 and r.json()["detail"] == "Serial not verified"
+
     def test_not_enforced_or_no_serial_yet(self, unauth_client):
         auth = {"Authorization": f"Bearer {self._token(3)}"}
         config = _config()

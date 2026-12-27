@@ -3950,13 +3950,20 @@ class UserInDB(User):
 # Add support for auth before seeing doc
 DOCS_COOKIE_MAX_AGE = 1800
 
+def _routed_path(request):
+    """The path *request* was routed by. Not request.url.path: Starlette
+    before 1.0.1 (CVE-2026-48710), the newest a Python 3.9 installs, builds
+    that URL from the Host header, which can make its path differ from the
+    path the request was routed to."""
+    return request.scope["path"]
+
 def _cookie_auth_allowed(request):
     """True if the /login_basic cookie may authenticate *request*. A browser
     sends it with any request to the VPS, a link or a form on another site
     included: GET /update or a POST of the admin's would have been made for
     whoever lured the admin there. The docs pages themselves only read, and
     their "Try it out" requests are made from the page, same origin."""
-    if request.url.path in ('/docs', '/openapi.json'):
+    if _routed_path(request) in ('/docs', '/openapi.json'):
         return True
     site = request.headers.get('sec-fetch-site')
     if site is not None:
@@ -4499,7 +4506,7 @@ def get_current_user(request: Request, token: str = Depends(oauth2_scheme)):
         raise credentials_exception
     if user.disabled:
         raise inactive_user_exception()
-    if _serial_unverified(omr_config_data, user, token, request.url.path):
+    if _serial_unverified(omr_config_data, user, token, _routed_path(request)):
         LOG.debug("get_current_user: token of %s not shown with its router's serial", log_safe(user.username))
         raise HTTPException(status_code=HTTP_403_FORBIDDEN, detail="Serial not verified")
     return user
